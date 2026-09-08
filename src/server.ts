@@ -1318,12 +1318,12 @@ export const createMcpServer = (): McpServer => {
 			const recordingPath = createPrivateOutputPath(`screen-recording-${Date.now()}.mp4`);
 			const outputPath = output || recordingPath;
 
-			const args = ["screenrecord", "--device", device, "--output", recordingPath, "--silent"];
+			const args = ["screenrecord", "--device", device, "--output", recordingPath];
 			if (timeLimit !== undefined) {
 				args.push("--time-limit", String(timeLimit));
 			}
 
-			const child = mobilecli.spawnCommand(args);
+			const child = await mobilecli.startScreenRecording(args);
 
 			const cleanup = () => {
 				activeRecordings.delete(device);
