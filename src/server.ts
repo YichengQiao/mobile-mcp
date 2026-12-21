@@ -964,9 +964,9 @@ export const createMcpServer = (): McpServer => {
 		{
 			device: z.string().describe("The device identifier to use. Use mobile_list_available_devices to find which devices are available to you."),
 			direction: z.enum(["up", "down", "left", "right"]).describe("The direction to swipe"),
-			x: z.coerce.number().min(0).optional().describe("The x coordinate to start the swipe from, in pixels. Give both x and y, or neither to start from the center of screen"),
-			y: z.coerce.number().min(0).optional().describe("The y coordinate to start the swipe from, in pixels. Give both x and y, or neither to start from the center of screen"),
-			distance: z.coerce.number().min(1).optional().describe("The distance to swipe in pixels. Defaults to 400 pixels for iOS or 30% of screen dimension for Android"),
+			x: z.coerce.number().min(0).optional().describe("The x coordinate to start the swipe from, in pixels. Give both x and y, or neither for a swipe centered on the screen"),
+			y: z.coerce.number().min(0).optional().describe("The y coordinate to start the swipe from, in pixels. Give both x and y, or neither for a swipe centered on the screen"),
+			distance: z.coerce.number().min(1).optional().describe("The distance to swipe in pixels. Without x and y, the gesture is centered and must fit on the screen. Omit to use the device default."),
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: true },
 		async ({ device, direction, x, y, distance }) => {
@@ -981,11 +981,31 @@ export const createMcpServer = (): McpServer => {
 				await robot.swipeFromCoordinate(x, y, direction, distance);
 				const distanceText = distance ? ` ${distance} pixels` : "";
 				return `Swiped ${direction}${distanceText} from coordinates: ${x}, ${y}`;
-			} else {
-				// Use center-based swipe
-				await robot.swipe(direction);
-				return `Swiped ${direction} on screen`;
 			}
+
+			if (distance !== undefined) {
+				// Keep the gesture centered, just like the default swipe. Round once
+				// so an odd distance doesn't lose a pixel between the two endpoints.
+				const { width, height } = await robot.getScreenSize();
+				const pixels = Math.round(distance);
+				const horizontal = direction === "left" || direction === "right";
+				const span = horizontal ? width : height;
+				if (!width || !height) {
+					throw new ActionableError("Could not determine the screen size for a centered swipe. Provide both x and y");
+				}
+				if (pixels >= span) {
+					throw new ActionableError("The requested swipe must fit on the screen. Check mobile_get_screen_size and use a shorter distance");
+				}
+				const low = Math.floor((span - pixels) / 2);
+				const start = direction === "left" || direction === "up" ? low + pixels : low;
+				const startX = horizontal ? start : Math.floor(width / 2);
+				const startY = horizontal ? Math.floor(height / 2) : start;
+				await robot.swipeFromCoordinate(startX, startY, direction, pixels);
+				return `Swiped ${direction} ${pixels} pixels on screen`;
+			}
+
+			await robot.swipe(direction);
+			return `Swiped ${direction} on screen`;
 		}
 	);
 
