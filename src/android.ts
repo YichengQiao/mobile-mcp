@@ -341,7 +341,8 @@ export class AndroidRobot implements Robot {
 			}
 		}
 
-		if (node.text || node["content-desc"] || node.hint || node["resource-id"] || node.checkable === "true") {
+		// Older uiautomator dumps omit hints, leaving some empty input fields with no label or ID.
+		if (node.class === "android.widget.EditText" || node.text || node["content-desc"] || node.hint || node["resource-id"] || node.checkable === "true") {
 			const element: ScreenElement = {
 				type: node.class || "text",
 				text: node.text,
