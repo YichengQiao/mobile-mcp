@@ -165,6 +165,7 @@ export const createMcpServer = (): McpServer => {
 
 	const mobilecli = new Mobilecli();
 	const activeRecordings = new Map<string, ActiveRecording>();
+	const startingRecordings = new Set<string>();
 	const agentVerifiedSimulators = new Set<string>();
 	const activeLoginProcesses: ChildProcess[] = [];
 	posthog("launch", {}).then();
@@ -993,6 +994,10 @@ export const createMcpServer = (): McpServer => {
 
 			getRobotFromDevice(device);
 
+			if (startingRecordings.has(device)) {
+				throw new ActionableError(`A recording is already starting on device "${device}". Wait for it to start before stopping it.`);
+			}
+
 			if (activeRecordings.has(device)) {
 				throw new ActionableError(`Device "${device}" is already being recorded. Stop the current recording first with mobile_stop_screen_recording.`);
 			}
@@ -1004,7 +1009,14 @@ export const createMcpServer = (): McpServer => {
 				args.push("--time-limit", String(timeLimit));
 			}
 
-			const child = await mobilecli.startScreenRecording(args);
+			// Reserve the device before yielding to the CLI readiness check.
+			startingRecordings.add(device);
+			let child: ChildProcess;
+			try {
+				child = await mobilecli.startScreenRecording(args);
+			} finally {
+				startingRecordings.delete(device);
+			}
 
 			const cleanup = () => {
 				activeRecordings.delete(device);
