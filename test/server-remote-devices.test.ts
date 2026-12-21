@@ -27,7 +27,7 @@ const FREE_PLAN_REMOTE_DEVICES_OUTPUT = JSON.stringify({
 const originalExecuteCommand = Mobilecli.prototype.executeCommand;
 
 const pretendMobilecliPrints = (remoteDevicesOutput: string): void => {
-	Mobilecli.prototype.executeCommand = function(args: string[]): string {
+	Mobilecli.prototype.executeCommand = async function(args: string[]): Promise<string> {
 		if (args[0] === "--version") {
 			return "mobilecli version 1.0.24";
 		}

@@ -8,7 +8,7 @@ function createMockMobileDevice(mockResponse: string): { device: MobileDevice; c
 	const device = new MobileDevice("test-device");
 	const calls: string[][] = [];
 
-	(device as any).mobilecli.executeCommand = function(args: string[]): string {
+	(device as any).mobilecli.executeCommand = async function(args: string[]): Promise<string> {
 		calls.push(args);
 		return mockResponse;
 	};
@@ -29,7 +29,7 @@ test.describe("MobileDevice", () => {
 		const screenshotArgumentsFor = async (options: ScreenshotOptions): Promise<string[]> => {
 			const device = new MobileDevice("test-device");
 			const calls: string[][] = [];
-			(device as any).mobilecli.executeCommandBuffer = function(args: string[]): Buffer {
+			(device as any).mobilecli.executeCommandBuffer = async function(args: string[]): Promise<Buffer> {
 				calls.push(args);
 				return Buffer.alloc(0);
 			};

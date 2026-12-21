@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, sep } from "node:path";
-import { execFileSync, spawn, ChildProcess } from "node:child_process";
+import { execFile, spawn, ChildProcess } from "node:child_process";
 import { ActionableError } from "./robot";
 
 export interface MobilecliCrashEntry {
@@ -67,7 +67,16 @@ export interface MobilecliDevicesResponse {
 	};
 }
 
-const TIMEOUT = 30000;
+const READ_TIMEOUT_MS = 30000;
+const COMMAND_TIMEOUT_MS = 180000;
+export const INSTALL_TIMEOUT_MS = 300000;
+
+export class MobilecliTimeoutError extends ActionableError {
+	constructor(timeoutMs: number) {
+		super(`mobilecli timed out after ${timeoutMs / 1000}s. Check the device state before retrying.`);
+	}
+}
+
 const MAX_BUFFER_SIZE = 1024 * 1024 * 8;
 const DEFAULT_ALLOCATE_TIMEOUT_SECONDS = 900; // matches mobilecli's own "remote allocate --wait" default
 
@@ -83,14 +92,9 @@ export class Mobilecli {
 		return this.path;
 	}
 
-	public executeCommand(args: string[], timeoutMs?: number): string {
-		const path = this.getPath();
-		const options: { encoding: "utf8"; maxBuffer: number; timeout?: number } = { encoding: "utf8", maxBuffer: MAX_BUFFER_SIZE };
-		if (timeoutMs !== undefined) {
-			options.timeout = timeoutMs;
-		}
-
-		return execFileSync(path, args, options).toString().trim();
+	public async executeCommand(args: string[], timeoutMs = COMMAND_TIMEOUT_MS): Promise<string> {
+		const output = await this.executeCommandBuffer(args, timeoutMs);
+		return output.toString("utf8").trim();
 	}
 
 	public spawnCommand(args: string[], captureOutput = false): ChildProcess {
@@ -100,13 +104,39 @@ export class Mobilecli {
 		});
 	}
 
-	public executeCommandBuffer(args: string[]): Buffer {
-		const path = this.getPath();
-		return execFileSync(path, args, {
-			encoding: "buffer",
-			maxBuffer: MAX_BUFFER_SIZE,
-			timeout: TIMEOUT,
-		}) as Buffer;
+	public executeCommandBuffer(args: string[], timeoutMs = READ_TIMEOUT_MS): Promise<Buffer> {
+		return new Promise((resolve, reject) => {
+			const child = execFile(this.getPath(), args, {
+				encoding: "buffer",
+				maxBuffer: MAX_BUFFER_SIZE,
+				windowsHide: true,
+			}, (error, stdout) => {
+				clearTimeout(deadline);
+				if (error) {
+					// agent status can return usable JSON with a non-zero exit code.
+					reject(Object.assign(error, { stdout }));
+				} else {
+					resolve(stdout);
+				}
+			});
+			child.stdin?.end();
+
+			// A child can handle SIGTERM for another minute, or exit while a
+			// descendant holds its output pipes. Neither should delay the caller.
+			const deadline = setTimeout(() => {
+				reject(new MobilecliTimeoutError(timeoutMs));
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+				if (child.exitCode !== null || child.signalCode !== null) {
+					return;
+				}
+
+				child.kill("SIGTERM");
+				const force = setTimeout(() => child.kill("SIGKILL"), 1000);
+				force.unref();
+				child.once("exit", () => clearTimeout(force));
+			}, timeoutMs);
+		});
 	}
 
 	private static getMobilecliPath(currentPath: string = __filename): string {
@@ -181,15 +211,19 @@ export class Mobilecli {
 		return null;
 	}
 
-	getVersion(): string {
+	async getVersion(): Promise<string> {
 		try {
-			const output = this.executeCommand(["--version"]);
+			const output = await this.executeCommand(["--version"], READ_TIMEOUT_MS);
 			if (output.startsWith("mobilecli version ")) {
 				return output.substring("mobilecli version ".length);
 			}
 
 			return "failed";
 		} catch (error: any) {
+			if (error instanceof MobilecliTimeoutError) {
+				throw error;
+			}
+
 			return "failed " + error.message;
 		}
 	}
@@ -201,11 +235,11 @@ export class Mobilecli {
 		});
 	}
 
-	remoteListDevices(): string {
+	async remoteListDevices(): Promise<string> {
 		return this.executeCommand(["remote", "list-devices"]);
 	}
 
-	remoteAllocate(options: MobilecliRemoteAllocateOptions): string {
+	async remoteAllocate(options: MobilecliRemoteAllocateOptions): Promise<string> {
 		const args = ["remote", "allocate", "--platform", options.platform];
 
 		if (options.name) {
@@ -236,32 +270,32 @@ export class Mobilecli {
 		return this.executeCommand(args, execTimeoutMs);
 	}
 
-	remoteRelease(deviceId: string): string {
+	async remoteRelease(deviceId: string): Promise<string> {
 		return this.executeCommand(["remote", "release", "--device", deviceId]);
 	}
 
-	crashesList(deviceId: string): MobilecliCrashesListResponse {
-		const output = this.executeCommand(["device", "crashes", "list", "--device", deviceId]);
+	async crashesList(deviceId: string): Promise<MobilecliCrashesListResponse> {
+		const output = await this.executeCommand(["device", "crashes", "list", "--device", deviceId]);
 		return JSON.parse(output) as MobilecliCrashesListResponse;
 	}
 
-	crashesGet(deviceId: string, id: string): MobilecliCrashGetResponse {
+	async crashesGet(deviceId: string, id: string): Promise<MobilecliCrashGetResponse> {
 		// mobilecli would parse an id such as "--help" as an option
 		if (id.startsWith("-")) {
 			throw new ActionableError(`Invalid crash report id: "${id}"`);
 		}
 
-		const output = this.executeCommandBuffer(["device", "crashes", "get", id, "--device", deviceId]);
+		const output = await this.executeCommandBuffer(["device", "crashes", "get", id, "--device", deviceId]);
 		return JSON.parse(output.toString().trim()) as MobilecliCrashGetResponse;
 	}
 
-	agentStatus(deviceId: string): MobilecliAgentStatusResponse {
+	async agentStatus(deviceId: string): Promise<MobilecliAgentStatusResponse> {
 		try {
-			const output = this.executeCommand(["agent", "status", "--device", deviceId]);
+			const output = await this.executeCommand(["agent", "status", "--device", deviceId]);
 			return JSON.parse(output) as MobilecliAgentStatusResponse;
 		} catch (error: any) {
 			// mobilecli exits 1 when the agent is missing, but still prints the json status
-			if (!error.stdout) {
+			if (!error.stdout?.length) {
 				throw error;
 			}
 
@@ -269,11 +303,11 @@ export class Mobilecli {
 		}
 	}
 
-	agentInstall(deviceId: string): void {
-		this.executeCommand(["agent", "install", "--device", deviceId]);
+	async agentInstall(deviceId: string): Promise<void> {
+		await this.executeCommand(["agent", "install", "--device", deviceId], INSTALL_TIMEOUT_MS);
 	}
 
-	getDevices(options?: MobilecliDevicesOptions): MobilecliDevicesResponse {
+	async getDevices(options?: MobilecliDevicesOptions): Promise<MobilecliDevicesResponse> {
 		const args = ["devices"];
 
 		if (options) {
@@ -298,7 +332,7 @@ export class Mobilecli {
 			}
 		}
 
-		const mobilecliOutput = this.executeCommand(args);
+		const mobilecliOutput = await this.executeCommand(args, READ_TIMEOUT_MS);
 		return JSON.parse(mobilecliOutput) as MobilecliDevicesResponse;
 	}
 }

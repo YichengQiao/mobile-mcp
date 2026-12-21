@@ -15,7 +15,7 @@ const originalExecuteCommand = Mobilecli.prototype.executeCommand;
 
 // answers the mobilecli commands that mobile_get_foreground_app runs, as if one android emulator is attached
 const pretendMobilecliReportsForegroundApp = (foreground: ForegroundAppData) => {
-	Mobilecli.prototype.executeCommand = function(args: string[]): string {
+	Mobilecli.prototype.executeCommand = async function(args: string[]): Promise<string> {
 		if (args[0] === "--version") {
 			return "mobilecli version 1.0.18";
 		}

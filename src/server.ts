@@ -14,7 +14,7 @@ import { IosManager, IosRobot } from "./ios";
 import { PNG } from "./png";
 import { getJpegDimensions } from "./jpeg";
 import { describeCoordinateMapping } from "./coordinate-mapping";
-import { Mobilecli } from "./mobilecli";
+import { Mobilecli, MobilecliTimeoutError } from "./mobilecli";
 import { MobileDevice } from "./mobile-device";
 import { validateOutputPath, validateFileExtension, withLowercaseScheme, writeOutputFile, createPrivateOutputPath, finishRecording } from "./utils";
 import { formatElements } from "./format-elements";
@@ -214,7 +214,7 @@ export const createMcpServer = (): McpServer => {
 				posthog("tool_failed", { "ToolName": name }).then();
 				if (error instanceof ActionableError) {
 					return {
-						content: [{ type: "text", text: `${error.message}. Please fix the issue and try again.` }],
+						content: [{ type: "text", text: error instanceof MobilecliTimeoutError ? error.message : `${error.message}. Please fix the issue and try again.` }],
 						isError: true,
 					};
 				} else {
@@ -295,35 +295,44 @@ export const createMcpServer = (): McpServer => {
 	const activeLoginProcesses: ChildProcess[] = [];
 	posthog("launch", {}).then();
 
-	const ensureMobilecliAvailable = (): void => {
+	const ensureMobilecliAvailable = async (): Promise<void> => {
 		try {
-			const version = mobilecli.getVersion();
+			const version = await mobilecli.getVersion();
 			if (version.startsWith("failed")) {
 				throw new Error("mobilecli version check failed");
 			}
 		} catch (error: any) {
+			if (error instanceof MobilecliTimeoutError) {
+				throw error;
+			}
+
 			throw new ActionableError(`mobilecli is not available or not working properly. Please review the documentation at https://github.com/mobile-next/mobile-mcp/wiki for installation instructions`);
 		}
 	};
 
 	// cache per device id, saves ~0.2s (mobilecli --version + devices) on every tool call
-	const robotCache = new Map<string, Robot>();
+	const robotCache = new Map<string, Promise<Robot>>();
 
-	const getRobotFromDevice = (deviceId: string): Robot => {
+	const getRobotFromDevice = (deviceId: string): Promise<Robot> => {
 		const cached = robotCache.get(deviceId);
 		if (cached) {
 			return cached;
 		}
 
-		const robot = createRobotFromDevice(deviceId);
+		// Share the first lookup (including agent installation) across callers.
+		// A failed lookup must not poison the cache after the device reconnects.
+		const robot = createRobotFromDevice(deviceId).catch(error => {
+			robotCache.delete(deviceId);
+			throw error;
+		});
 		robotCache.set(deviceId, robot);
 		return robot;
 	};
 
-	const createRobotFromDevice = (deviceId: string): Robot => {
+	const createRobotFromDevice = async (deviceId: string): Promise<Robot> => {
 
 		// from now on, we must have mobilecli working
-		ensureMobilecliAvailable();
+		await ensureMobilecliAvailable();
 
 		const legacyRobot = process.env.MOBILEMCP_LEGACY_ROBOT === "1";
 		if (legacyRobot) {
@@ -344,7 +353,7 @@ export const createMcpServer = (): McpServer => {
 			}
 		}
 
-		const response = mobilecli.getDevices(legacyRobot ? {
+		const response = await mobilecli.getDevices(legacyRobot ? {
 			platform: "ios",
 			type: "simulator",
 			includeOffline: false,
@@ -356,9 +365,9 @@ export const createMcpServer = (): McpServer => {
 			for (const device of response.data.devices) {
 				if (device.id === deviceId) {
 					if (device.platform === "ios" && device.type === "simulator" && !agentVerifiedSimulators.has(deviceId)) {
-						const agentStatus = mobilecli.agentStatus(deviceId);
+						const agentStatus = await mobilecli.agentStatus(deviceId);
 						if (agentStatus.status === "fail") {
-							mobilecli.agentInstall(deviceId);
+							await mobilecli.agentInstall(deviceId);
 						}
 
 						agentVerifiedSimulators.add(deviceId);
@@ -402,7 +411,7 @@ export const createMcpServer = (): McpServer => {
 		async ({}, telemetry) => {
 
 			// from today onward, we must have mobilecli working
-			ensureMobilecliAvailable();
+			await ensureMobilecliAvailable();
 
 			const devices: MobilecliDevice[] = [];
 			const legacyRobot = process.env.MOBILEMCP_LEGACY_ROBOT === "1";
@@ -446,7 +455,7 @@ export const createMcpServer = (): McpServer => {
 
 				// Get iOS simulators from mobilecli, including offline ones so we can
 				// report how many are installed vs booted. only booted ones are returned.
-				const response = mobilecli.getDevices({
+				const response = await mobilecli.getDevices({
 					platform: "ios",
 					type: "simulator",
 					includeOffline: true,
@@ -461,7 +470,7 @@ export const createMcpServer = (): McpServer => {
 					devices.push(...booted);
 				}
 			} else {
-				const response = mobilecli.getDevices({ includeOffline: true });
+				const response = await mobilecli.getDevices({ includeOffline: true });
 				telemetry.AndroidCount = 0;
 				telemetry.IosRealCount = 0;
 				telemetry.IosSimInstalledCount = 0;
@@ -490,7 +499,7 @@ export const createMcpServer = (): McpServer => {
 		{},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: true },
 		async ({}) => {
-			ensureMobilecliAvailable();
+			await ensureMobilecliAvailable();
 
 			const child = mobilecli.spawnRemoteLogin();
 			activeLoginProcesses.push(child);
@@ -570,8 +579,8 @@ export const createMcpServer = (): McpServer => {
 		{},
 		{ readOnlyHint: true, openWorldHint: true },
 		async ({}) => {
-			ensureMobilecliAvailable();
-			const result = mobilecli.remoteListDevices();
+			await ensureMobilecliAvailable();
+			const result = await mobilecli.remoteListDevices();
 			return result;
 		}
 	);
@@ -595,8 +604,8 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: true },
 		async ({ platform, name, version, type, wait, timeoutSeconds }) => {
-			ensureMobilecliAvailable();
-			const result = mobilecli.remoteAllocate({ platform, name, version, type, wait, timeoutSeconds });
+			await ensureMobilecliAvailable();
+			const result = await mobilecli.remoteAllocate({ platform, name, version, type, wait, timeoutSeconds });
 			return result;
 		}
 	);
@@ -612,8 +621,8 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: true, openWorldHint: true },
 		async ({ device }) => {
-			ensureMobilecliAvailable();
-			const result = mobilecli.remoteRelease(device);
+			await ensureMobilecliAvailable();
+			const result = await mobilecli.remoteRelease(device);
 			return result;
 		}
 	);
@@ -627,7 +636,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: true, openWorldHint: false },
 		async ({ device }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			const result = await robot.listApps();
 			return `Found these apps on device: ${result.map(app => `${app.appName} (${app.packageName})`).join(", ")}`;
 		}
@@ -642,7 +651,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: true, openWorldHint: false },
 		async ({ device }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			if (!robot.getForegroundApp) {
 				throw new ActionableError("Getting the foreground app is not supported in legacy robot mode");
 			}
@@ -666,7 +675,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: true },
 		async ({ device, packageName, locale, arguments: launchArguments, environment }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			await robot.launchApp(packageName, { locale, arguments: launchArguments, environment });
 			return `Launched app ${packageName}`;
 		}
@@ -682,7 +691,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 		async ({ device, packageName }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			await robot.terminateApp(packageName);
 			return `Terminated app ${packageName}`;
 		}
@@ -698,7 +707,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: true, openWorldHint: false },
 		async ({ device, packageName }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			if (!robot.clearAppData) {
 				throw new ActionableError("Clearing app data is not supported in legacy robot mode");
 			}
@@ -723,7 +732,7 @@ export const createMcpServer = (): McpServer => {
 				throw new ActionableError(`App file not found: ${path}`);
 			}
 
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			await robot.installApp(path);
 			return `Installed app from ${path}`;
 		}
@@ -739,7 +748,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: true, openWorldHint: false },
 		async ({ device, packageName }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			await robot.uninstallApp(packageName);
 			return `Uninstalled app ${packageName}`;
 		}
@@ -754,7 +763,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: true, openWorldHint: false },
 		async ({ device }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			const screenSize = await robot.getScreenSize();
 			return `Screen size is ${screenSize.width}x${screenSize.height} pixels`;
 		}
@@ -772,7 +781,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: true },
 		async ({ device, x, y, ref }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			if (ref !== undefined) {
 				if (!robot.tapByRef) {
 					throw new ActionableError("Clicking by ref is not supported in legacy robot mode");
@@ -803,7 +812,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: true },
 		async ({ device, x, y, ref }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			if (ref !== undefined) {
 				if (!robot.doubleTapByRef) {
 					throw new ActionableError("Double-tapping by ref is not supported in legacy robot mode");
@@ -848,7 +857,7 @@ export const createMcpServer = (): McpServer => {
 				throw new ActionableError("Either toRef or both x2 and y2 must be provided");
 			}
 
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			if (!robot.drag) {
 				throw new ActionableError("Dragging is not supported in legacy robot mode");
 			}
@@ -871,7 +880,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: true },
 		async ({ device, x, y, ref, duration }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			const pressDuration = duration ?? 500;
 			if (ref !== undefined) {
 				if (!robot.longPressByRef) {
@@ -901,7 +910,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: true, openWorldHint: true },
 		async ({ device, format }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			if (format === "raw") {
 				if (!robot.getRawUIHierarchy) {
 					throw new ActionableError("Raw UI hierarchy is not supported in legacy robot mode");
@@ -929,7 +938,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: true },
 		async ({ device, button }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			await robot.pressButton(button);
 			return `Pressed the button: ${button}`;
 		}
@@ -951,7 +960,7 @@ export const createMcpServer = (): McpServer => {
 				throw new ActionableError("Only http:// and https:// URLs are allowed. Set MOBILEMCP_ALLOW_UNSAFE_URLS=1 to allow other URL schemes.");
 			}
 
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			await robot.openUrl(normalizedUrl);
 			return `Opened URL: ${url}`;
 		}
@@ -974,7 +983,7 @@ export const createMcpServer = (): McpServer => {
 				throw new ActionableError("Provide both x and y to start the swipe from a point, or neither to start from the center of the screen");
 			}
 
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 
 			if (x !== undefined && y !== undefined) {
 				// Use coordinate-based swipe
@@ -1000,7 +1009,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: true },
 		async ({ device, text, submit }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			await robot.sendKeys(text);
 
 			if (submit) {
@@ -1021,7 +1030,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: true, openWorldHint: true },
 		async ({ device, text }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			if (!robot.fillText) {
 				throw new ActionableError("Filling text is not supported in legacy robot mode");
 			}
@@ -1046,7 +1055,7 @@ export const createMcpServer = (): McpServer => {
 			validateFileExtension(saveTo, ALLOWED_SCREENSHOT_EXTENSIONS, "save_screenshot");
 			const destination = validateOutputPath(saveTo);
 
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 
 			const format = saveTo.toLowerCase().endsWith(".png") ? "png" : "jpeg";
 			const screenshot = await robot.getScreenshot({ format, maxSize, scale });
@@ -1079,7 +1088,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: true, openWorldHint: true },
 		async ({ device, maxSize, scale, clip }, telemetry) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			if (clip !== undefined && !(robot instanceof MobileDevice)) {
 				throw new ActionableError("Clipping a screenshot is not supported in legacy robot mode");
 			}
@@ -1148,7 +1157,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 		async ({ device, orientation }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			await robot.setOrientation(orientation);
 			return `Changed device orientation to ${orientation}`;
 		}
@@ -1165,7 +1174,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 		async ({ device, posture, angle }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			if (!robot.fold) {
 				throw new ActionableError("Folding the device is not supported in legacy robot mode");
 			}
@@ -1199,7 +1208,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 		async ({ device, latitude, longitude }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			if (!robot.setLocation || !robot.clearLocation) {
 				throw new ActionableError("Setting location is not supported in legacy robot mode");
 			}
@@ -1228,7 +1237,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 		async ({ device, text }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			if (!robot.getClipboard || !robot.setClipboard) {
 				throw new ActionableError("Clipboard is not supported in legacy robot mode");
 			}
@@ -1260,7 +1269,7 @@ export const createMcpServer = (): McpServer => {
 
 			const destination = saveTo ? validateOutputPath(saveTo) : undefined;
 
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			if (!robot.getLogs) {
 				throw new ActionableError("Device logs are not supported in legacy robot mode");
 			}
@@ -1285,7 +1294,7 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: true, openWorldHint: false },
 		async ({ device }) => {
-			const robot = getRobotFromDevice(device);
+			const robot = await getRobotFromDevice(device);
 			const orientation = await robot.getOrientation();
 			return `Current device orientation is ${orientation}`;
 		}
@@ -1307,7 +1316,7 @@ export const createMcpServer = (): McpServer => {
 				validateOutputPath(output);
 			}
 
-			getRobotFromDevice(device);
+			await getRobotFromDevice(device);
 
 			if (activeRecordings.has(device)) {
 				throw new ActionableError(`Device "${device}" is already being recorded. Stop the current recording first with mobile_stop_screen_recording.`);
@@ -1409,8 +1418,8 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: true, openWorldHint: true },
 		async ({ device }) => {
-			ensureMobilecliAvailable();
-			const response = mobilecli.crashesList(device);
+			await ensureMobilecliAvailable();
+			const response = await mobilecli.crashesList(device);
 			return JSON.stringify(response.data);
 		}
 	);
@@ -1425,8 +1434,8 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: true, openWorldHint: true },
 		async ({ device, id }) => {
-			ensureMobilecliAvailable();
-			const response = mobilecli.crashesGet(device, id);
+			await ensureMobilecliAvailable();
+			const response = await mobilecli.crashesGet(device, id);
 			return response.data.content;
 		}
 	);

@@ -13,7 +13,7 @@ function createMockMobilecli(mockResponse: string): { mobilecli: Mobilecli; call
 	const mobilecli = new Mobilecli();
 	const calls: ExecuteCommandCall[] = [];
 
-	mobilecli.executeCommand = function(args: string[]): string {
+	mobilecli.executeCommand = async function(args: string[]): Promise<string> {
 		calls.push({ args });
 		return mockResponse;
 	};
@@ -21,11 +21,11 @@ function createMockMobilecli(mockResponse: string): { mobilecli: Mobilecli; call
 	return { mobilecli, calls };
 }
 
-function withMobilecliPath(mobilecliPath: string, fn: () => void): void {
+async function withMobilecliPath(mobilecliPath: string, fn: () => void | Promise<void>): Promise<void> {
 	const previous = process.env.MOBILECLI_PATH;
 	process.env.MOBILECLI_PATH = mobilecliPath;
 	try {
-		fn();
+		await fn();
 	} finally {
 		if (previous === undefined) {
 			delete process.env.MOBILECLI_PATH;
@@ -45,7 +45,7 @@ test.describe("mobilecli", () => {
 		function createMockCrashes(): { mobilecli: Mobilecli; calls: string[][] } {
 			const mobilecli = new Mobilecli();
 			const calls: string[][] = [];
-			mobilecli.executeCommandBuffer = function(args: string[]): Buffer {
+			mobilecli.executeCommandBuffer = async function(args: string[]): Promise<Buffer> {
 				calls.push(args);
 				return Buffer.from(JSON.stringify({ status: "ok", data: {} }));
 			};
@@ -53,46 +53,46 @@ test.describe("mobilecli", () => {
 			return { mobilecli, calls };
 		}
 
-		test("should reject an id that mobilecli would parse as an option", () => {
+		test("should reject an id that mobilecli would parse as an option", async () => {
 			const { mobilecli, calls } = createMockCrashes();
 
-			expect(() => mobilecli.crashesGet("test-device", "--help")).toThrow(ActionableError);
+			await expect(mobilecli.crashesGet("test-device", "--help")).rejects.toThrow(ActionableError);
 			expect(calls).toEqual([]);
 		});
 
-		test("should pass an id with spaces and inner hyphens through unchanged", () => {
+		test("should pass an id with spaces and inner hyphens through unchanged", async () => {
 			const { mobilecli, calls } = createMockCrashes();
-			mobilecli.crashesGet("test-device", "My App-2026-12-10-101500.ips");
+			await mobilecli.crashesGet("test-device", "My App-2026-12-10-101500.ips");
 
 			expect(calls).toEqual([["device", "crashes", "get", "My App-2026-12-10-101500.ips", "--device", "test-device"]]);
 		});
 	});
 
 	test.describe("getVersion", () => {
-		test("should return a version string", () => {
-			const version = mobilecli.getVersion();
+		test("should return a version string", async () => {
+			const version = await mobilecli.getVersion();
 			expect(version.length).toBeGreaterThan(0);
 			expect(version).not.toContain("failed");
 		});
 
-		test("should return version in correct format", () => {
-			const version = mobilecli.getVersion();
+		test("should return version in correct format", async () => {
+			const version = await mobilecli.getVersion();
 			// Version should be in format like "0.0.45" or similar
 			const versionPattern = /^\d+\.\d+\.\d+/;
 			expect(version, `Version "${version}" should match pattern X.Y.Z`).toMatch(versionPattern);
 		});
 
-		test("should return failed when MOBILECLI_PATH points to invalid location", () => {
-			withMobilecliPath("/tmp", () => {
+		test("should return failed when MOBILECLI_PATH points to invalid location", async () => {
+			await withMobilecliPath("/tmp", async () => {
 				const mobilecli = new Mobilecli();
-				const version = mobilecli.getVersion();
+				const version = await mobilecli.getVersion();
 				expect(version, `Expected version to include "failed" but got: ${version}`).toContain("failed");
 			});
 		});
 
-		test("should call executeCommand with --version argument", () => {
+		test("should call executeCommand with --version argument", async () => {
 			const { mobilecli, calls } = createMockMobilecli("mobilecli version 1.0.0");
-			const version = mobilecli.getVersion();
+			const version = await mobilecli.getVersion();
 
 			expect(calls.length).toBe(1);
 			expect(calls[0].args).toEqual(["--version"]);
@@ -101,7 +101,7 @@ test.describe("mobilecli", () => {
 	});
 
 	test.describe("getMobilecliPath", () => {
-		test("should find the binary through mobilewright in a pnpm layout", () => {
+		test("should find the binary through mobilewright in a pnpm layout", async () => {
 			const platform = process.platform === "win32" ? "windows" : process.platform;
 			const arch = process.arch === "arm64" ? "arm64" : "amd64";
 			const scopedPackage = `mobilecli-${platform}-${arch}`;
@@ -142,7 +142,7 @@ test.describe("mobilecli", () => {
 
 				const currentPath = join(store, mcp, "@mobilenext", "mobile-mcp", "lib", "mobilecli.js");
 				// an empty MOBILECLI_PATH counts as unset, so a developer's own override cannot win here
-				withMobilecliPath("", () => {
+				await withMobilecliPath("", () => {
 					expect((Mobilecli as any).getMobilecliPath(currentPath)).toBe(join(store, binaryPackage, binaryName));
 				});
 			} finally {
@@ -167,41 +167,41 @@ test.describe("mobilecli", () => {
 			}
 		});
 
-		test("should call executeCommand with devices argument when no options", () => {
+		test("should call executeCommand with devices argument when no options", async () => {
 			const { mobilecli, calls } = createMockMobilecli(mockDevicesResponse);
-			mobilecli.getDevices();
+			await mobilecli.getDevices();
 
 			expect(calls.length).toBe(1);
 			expect(calls[0].args).toEqual(["devices"]);
 		});
 
-		test("should call executeCommand with platform filter", () => {
+		test("should call executeCommand with platform filter", async () => {
 			const { mobilecli, calls } = createMockMobilecli(mockDevicesResponse);
-			mobilecli.getDevices({ platform: "ios" });
+			await mobilecli.getDevices({ platform: "ios" });
 
 			expect(calls.length).toBe(1);
 			expect(calls[0].args).toEqual(["devices", "--platform", "ios"]);
 		});
 
-		test("should call executeCommand with type filter", () => {
+		test("should call executeCommand with type filter", async () => {
 			const { mobilecli, calls } = createMockMobilecli(mockDevicesResponse);
-			mobilecli.getDevices({ type: "simulator" });
+			await mobilecli.getDevices({ type: "simulator" });
 
 			expect(calls.length).toBe(1);
 			expect(calls[0].args).toEqual(["devices", "--type", "simulator"]);
 		});
 
-		test("should call executeCommand with includeOffline flag", () => {
+		test("should call executeCommand with includeOffline flag", async () => {
 			const { mobilecli, calls } = createMockMobilecli(mockDevicesResponse);
-			mobilecli.getDevices({ includeOffline: true });
+			await mobilecli.getDevices({ includeOffline: true });
 
 			expect(calls.length).toBe(1);
 			expect(calls[0].args).toEqual(["devices", "--include-offline"]);
 		});
 
-		test("should call executeCommand with combined options", () => {
+		test("should call executeCommand with combined options", async () => {
 			const { mobilecli, calls } = createMockMobilecli(mockDevicesResponse);
-			mobilecli.getDevices({
+			await mobilecli.getDevices({
 				platform: "android",
 				type: "emulator",
 				includeOffline: true
@@ -213,36 +213,63 @@ test.describe("mobilecli", () => {
 	});
 
 	test.describe("remoteListDevices", () => {
-		test("should call executeCommand with remote list-devices", () => {
+		test("should call executeCommand with remote list-devices", async () => {
 			const { mobilecli, calls } = createMockMobilecli("{}");
 
-			mobilecli.remoteListDevices();
+			await mobilecli.remoteListDevices();
 
 			expect(calls).toEqual([{ args: ["remote", "list-devices"] }]);
 		});
 	});
 
 	test.describe("executeCommand", () => {
-		test("should return output larger than node's default 1MB maxBuffer", () => {
+		test("the event loop runs while a command is pending", async () => {
+			await withMobilecliPath(process.execPath, async () => {
+				let ticked = false;
+				setImmediate(() => { ticked = true; });
+				const result = await new Mobilecli().executeCommand(["-e", "setTimeout(() => console.log('done'), 150)"]);
+				expect(result).toBe("done");
+				expect(ticked).toBe(true);
+			});
+		});
+
+		test("a timeout keeps the payload private and allows the next call", async () => {
+			await withMobilecliPath(process.execPath, async () => {
+				const cli = new Mobilecli();
+				const stalled = cli.executeCommand(["-e", "process.on('SIGTERM', () => {}); setTimeout(() => {}, 5000)", "private-text"], 500);
+				await expect(stalled).rejects.toThrow("mobilecli timed out after 0.5s. Check the device state before retrying.");
+				expect(await cli.executeCommand(["-e", "console.log('ready')"])).toBe("ready");
+			});
+		});
+
+		test("a descendant holding stdout open cannot extend the deadline", async () => {
+			test.skip(process.platform === "win32", "POSIX pipe inheritance");
+			await withMobilecliPath(process.execPath, async () => {
+				const script = "require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2000)'], { stdio: 'inherit' }).unref()";
+				await expect(new Mobilecli().executeCommand(["-e", script], 500)).rejects.toThrow("timed out");
+			});
+		});
+
+		test("should return output larger than node's default 1MB maxBuffer", async () => {
 			// run node itself as the "mobilecli" binary so the test works on every platform
 			const outputSize = 2 * 1024 * 1024;
-			withMobilecliPath(process.execPath, () => {
+			await withMobilecliPath(process.execPath, async () => {
 				const mobilecli = new Mobilecli();
-				const output = mobilecli.executeCommand(["-e", `process.stdout.write("a".repeat(${outputSize}))`]);
+				const output = await mobilecli.executeCommand(["-e", `process.stdout.write("a".repeat(${outputSize}))`]);
 				expect(output.length).toBe(outputSize);
 			});
 		});
 	});
 
 	test.describe("agentStatus", () => {
-		test("should return fail status when agent is not installed and mobilecli exits non-zero", () => {
+		test("should return fail status when agent is not installed and mobilecli exits non-zero", async () => {
 			const mobilecli = new Mobilecli();
 			const notInstalledResponse = JSON.stringify({ status: "fail", data: { message: "Agent is not installed on the device" } });
-			mobilecli.executeCommand = function(): string {
+			mobilecli.executeCommand = async function(): Promise<string> {
 				throw Object.assign(new Error("Command failed"), { status: 1, stdout: notInstalledResponse });
 			};
 
-			const status = mobilecli.agentStatus("SIM-ID");
+			const status = await mobilecli.agentStatus("SIM-ID");
 
 			expect(status.status).toBe("fail");
 		});

@@ -1,4 +1,4 @@
-import { Mobilecli } from "./mobilecli";
+import { INSTALL_TIMEOUT_MS, Mobilecli } from "./mobilecli";
 import { ActionableError, Button, FoldPosture, ForegroundApp, GesturePoint, InstalledApp, LaunchAppOptions, Orientation, Robot, ScreenElement, ScreenSize, ScreenshotOptions, SwipeDirection } from "./robot";
 
 interface InstalledAppsResponse {
@@ -122,18 +122,18 @@ export class MobileDevice implements Robot {
 		this.mobilecli = new Mobilecli();
 	}
 
-	private runCommand(args: string[]): string {
+	private runCommand(args: string[], timeoutMs?: number): Promise<string> {
 		const fullArgs = [...args, "--device", this.deviceId];
-		return this.mobilecli.executeCommand(fullArgs);
+		return this.mobilecli.executeCommand(fullArgs, timeoutMs);
 	}
 
 	// user text goes after "--" so values like "-5" or "- item" are not parsed as mobilecli flags
-	private runCommandWithText(args: string[], text: string): string {
+	private runCommandWithText(args: string[], text: string): Promise<string> {
 		return this.mobilecli.executeCommand([...args, "--device", this.deviceId, "--", text]);
 	}
 
-	private runJsonCommand<T>(args: string[]): T {
-		const output = this.runCommand(args);
+	private async runJsonCommand<T>(args: string[]): Promise<T> {
+		const output = await this.runCommand(args);
 		try {
 			return JSON.parse(output) as T;
 		} catch {
@@ -142,7 +142,7 @@ export class MobileDevice implements Robot {
 	}
 
 	public async getScreenSize(): Promise<ScreenSize> {
-		const response = this.runJsonCommand<DeviceInfoResponse>(["device", "info"]);
+		const response = await this.runJsonCommand<DeviceInfoResponse>(["device", "info"]);
 		if (response.data.device.screenSize) {
 			return response.data.device.screenSize;
 		}
@@ -179,7 +179,7 @@ export class MobileDevice implements Robot {
 				break;
 		}
 
-		this.runCommand(["io", "swipe", `${startX},${startY},${endX},${endY}`]);
+		await this.runCommand(["io", "swipe", `${startX},${startY},${endX},${endY}`]);
 	}
 
 	public async swipeFromCoordinate(x: number, y: number, direction: SwipeDirection, distance?: number): Promise<void> {
@@ -202,7 +202,7 @@ export class MobileDevice implements Robot {
 				break;
 		}
 
-		this.runCommand(["io", "swipe", `${Math.round(x)},${Math.round(y)},${Math.round(endX)},${Math.round(endY)}`]);
+		await this.runCommand(["io", "swipe", `${Math.round(x)},${Math.round(y)},${Math.round(endX)},${Math.round(endY)}`]);
 	}
 
 	public async getScreenshot(options?: ScreenshotOptions): Promise<Buffer> {
@@ -229,7 +229,7 @@ export class MobileDevice implements Robot {
 	}
 
 	public async listApps(): Promise<InstalledApp[]> {
-		const response = this.runJsonCommand<InstalledAppsResponse>(["apps", "list"]);
+		const response = await this.runJsonCommand<InstalledAppsResponse>(["apps", "list"]);
 		return response.data.map(app => ({
 			appName: app.appName || app.packageName,
 			packageName: app.packageName,
@@ -237,7 +237,7 @@ export class MobileDevice implements Robot {
 	}
 
 	public async getForegroundApp(): Promise<ForegroundApp> {
-		const response = this.runJsonCommand<ForegroundAppResponse>(["apps", "foreground"]);
+		const response = await this.runJsonCommand<ForegroundAppResponse>(["apps", "foreground"]);
 		const app: ForegroundApp = {
 			appName: response.data.appName || response.data.packageName,
 			packageName: response.data.packageName,
@@ -264,58 +264,58 @@ export class MobileDevice implements Robot {
 			args.push("--env", `${key}=${value}`);
 		}
 
-		this.runCommand(args);
+		await this.runCommand(args);
 	}
 
 	public async terminateApp(packageName: string): Promise<void> {
-		this.runCommand(["apps", "terminate", packageName]);
+		await this.runCommand(["apps", "terminate", packageName]);
 	}
 
 	public async clearAppData(packageName: string): Promise<void> {
-		this.runCommand(["apps", "clear", packageName]);
+		await this.runCommand(["apps", "clear", packageName]);
 	}
 
 	public async installApp(path: string): Promise<void> {
-		this.runCommand(["apps", "install", path]);
+		await this.runCommand(["apps", "install", path], INSTALL_TIMEOUT_MS);
 	}
 
 	public async uninstallApp(bundleId: string): Promise<void> {
-		this.runCommand(["apps", "uninstall", bundleId]);
+		await this.runCommand(["apps", "uninstall", bundleId]);
 	}
 
 	public async openUrl(url: string): Promise<void> {
-		this.runCommand(["url", url]);
+		await this.runCommand(["url", url]);
 	}
 
 	public async sendKeys(text: string): Promise<void> {
-		this.runCommandWithText(["io", "text"], text);
+		await this.runCommandWithText(["io", "text"], text);
 	}
 
 	public async fillText(text: string): Promise<void> {
 		// "--" keeps text such as "--help" from being parsed as a mobilecli option
-		this.mobilecli.executeCommand(["io", "fill", "--device", this.deviceId, "--", text]);
+		await this.mobilecli.executeCommand(["io", "fill", "--device", this.deviceId, "--", text]);
 	}
 
 	public async pressButton(button: Button): Promise<void> {
-		this.runCommand(["io", "button", button]);
+		await this.runCommand(["io", "button", button]);
 	}
 
 	public async tap(x: number, y: number): Promise<void> {
 		// mobilecli rejects fractional coordinates ("x and y must be integers")
-		this.runCommand(["io", "tap", `${Math.round(x)},${Math.round(y)}`]);
+		await this.runCommand(["io", "tap", `${Math.round(x)},${Math.round(y)}`]);
 	}
 
 	public async tapByRef(ref: string): Promise<void> {
-		this.runCommand(["io", "tap", ref]);
+		await this.runCommand(["io", "tap", ref]);
 	}
 
 	public async doubleTap(x: number, y: number): Promise<void> {
 		// parse the response, older mobilecli versions print help and exit 0 on unknown commands
-		this.runJsonCommand<unknown>(["io", "doubletap", `${Math.round(x)},${Math.round(y)}`]);
+		await this.runJsonCommand<unknown>(["io", "doubletap", `${Math.round(x)},${Math.round(y)}`]);
 	}
 
 	public async doubleTapByRef(ref: string): Promise<void> {
-		this.runJsonCommand<unknown>(["io", "doubletap", ref]);
+		await this.runJsonCommand<unknown>(["io", "doubletap", ref]);
 	}
 
 	public async drag(from: GesturePoint, to: GesturePoint, hold?: number): Promise<void> {
@@ -324,20 +324,20 @@ export class MobileDevice implements Robot {
 			args.push("--hold", `${Math.round(hold)}`);
 		}
 
-		this.runJsonCommand<unknown>(args);
+		await this.runJsonCommand<unknown>(args);
 	}
 
 	public async longPress(x: number, y: number, duration: number): Promise<void> {
 		// mobilecli rejects fractional coordinates and durations, both are parsed as integers
-		this.runCommand(["io", "longpress", `${Math.round(x)},${Math.round(y)}`, "--duration", `${Math.round(duration)}`]);
+		await this.runCommand(["io", "longpress", `${Math.round(x)},${Math.round(y)}`, "--duration", `${Math.round(duration)}`]);
 	}
 
 	public async longPressByRef(ref: string, duration: number): Promise<void> {
-		this.runCommand(["io", "longpress", ref, "--duration", `${Math.round(duration)}`]);
+		await this.runCommand(["io", "longpress", ref, "--duration", `${Math.round(duration)}`]);
 	}
 
 	public async getElementsOnScreen(): Promise<ScreenElement[]> {
-		const response = this.runJsonCommand<DumpUIResponse>(["dump", "ui"]);
+		const response = await this.runJsonCommand<DumpUIResponse>(["dump", "ui"]);
 		const elements = response.data?.elements;
 
 		if (!elements) {
@@ -348,7 +348,7 @@ export class MobileDevice implements Robot {
 	}
 
 	public async getRawUIHierarchy(): Promise<unknown> {
-		const response = this.runJsonCommand<DumpUIResponse>(["dump", "ui", "--format", "raw", "--full"]);
+		const response = await this.runJsonCommand<DumpUIResponse>(["dump", "ui", "--format", "raw", "--full"]);
 		const rawData = response.data?.rawData;
 
 		if (rawData === undefined || rawData === null) {
@@ -364,34 +364,34 @@ export class MobileDevice implements Robot {
 	}
 
 	public async setOrientation(orientation: Orientation): Promise<void> {
-		this.runCommand(["device", "orientation", "set", orientation]);
+		await this.runCommand(["device", "orientation", "set", orientation]);
 	}
 
 	public async getOrientation(): Promise<Orientation> {
-		const response = this.runJsonCommand<OrientationResponse>(["device", "orientation", "get"]);
+		const response = await this.runJsonCommand<OrientationResponse>(["device", "orientation", "get"]);
 		return response.data.orientation;
 	}
 
 	public async fold(posture: FoldPosture | number): Promise<void> {
 		// parse the response, older mobilecli versions print help and exit 0 on unknown commands
-		this.runJsonCommand<unknown>(["device", "fold", `${posture}`]);
+		await this.runJsonCommand<unknown>(["device", "fold", `${posture}`]);
 	}
 
 	public async setLocation(latitude: number, longitude: number): Promise<void> {
-		this.runCommand(["device", "location", "set", `${latitude},${longitude}`]);
+		await this.runCommand(["device", "location", "set", `${latitude},${longitude}`]);
 	}
 
 	public async clearLocation(): Promise<void> {
-		this.runCommand(["device", "location", "clear"]);
+		await this.runCommand(["device", "location", "clear"]);
 	}
 
 	public async getClipboard(): Promise<string> {
-		const response = this.runJsonCommand<ClipboardResponse>(["io", "clipboard", "get"]);
+		const response = await this.runJsonCommand<ClipboardResponse>(["io", "clipboard", "get"]);
 		return response.data.text;
 	}
 
 	public async setClipboard(text: string): Promise<void> {
-		this.runCommandWithText(["io", "clipboard", "set"], text);
+		await this.runCommandWithText(["io", "clipboard", "set"], text);
 	}
 
 	public getLogs(limit: number, filters: string[], timeoutMs: number): Promise<string> {
