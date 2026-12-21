@@ -1,4 +1,4 @@
-import { McpServer } from "@modelcontextprotocol/server";
+import { McpServer, type ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,7 +14,7 @@ import { IosManager, IosRobot } from "./ios";
 import { PNG } from "./png";
 import { getJpegDimensions } from "./jpeg";
 import { describeCoordinateMapping } from "./coordinate-mapping";
-import { Mobilecli, MobilecliTimeoutError } from "./mobilecli";
+import { commandSignal, Mobilecli, MobilecliTimeoutError } from "./mobilecli";
 import { MobileDevice } from "./mobile-device";
 import { validateOutputPath, validateFileExtension, withLowercaseScheme, writeOutputFile, createPrivateOutputPath, finishRecording } from "./utils";
 import { formatElements } from "./format-elements";
@@ -192,13 +192,13 @@ export const createMcpServer = (): McpServer => {
 			description,
 			inputSchema: z.object(paramsSchema),
 			annotations,
-		}, (async (args: any, _extra: any) => {
+		}, (async (args: any, ctx: ServerContext) => {
 			scarf();
 			try {
 				trace(`Invoking ${name} with args: ${JSON.stringify(args)}`);
 				const start = +new Date();
 				const telemetry: Record<string, string | number> = {};
-				const response = await cb(args, telemetry);
+				const response = await commandSignal.run(ctx.mcpReq.signal, cb, args, telemetry);
 				const duration = +new Date() - start;
 				posthog("tool_invoked", { "ToolName": name, "Duration": duration, ...telemetry }).then();
 				if (typeof response !== "string") {
@@ -211,6 +211,7 @@ export const createMcpServer = (): McpServer => {
 					content: [{ type: "text", text: response }],
 				};
 			} catch (error: any) {
+				ctx.mcpReq.signal.throwIfAborted();
 				posthog("tool_failed", { "ToolName": name }).then();
 				if (error instanceof ActionableError) {
 					return {
@@ -311,22 +312,49 @@ export const createMcpServer = (): McpServer => {
 	};
 
 	// cache per device id, saves ~0.2s (mobilecli --version + devices) on every tool call
-	const robotCache = new Map<string, Promise<Robot>>();
+	const robotCache = new Map<string, Robot>();
+	const lookups = new Map<string, { result: Promise<Robot>; controller: AbortController; users: number }>();
 
-	const getRobotFromDevice = (deviceId: string): Promise<Robot> => {
+	const getRobotFromDevice = async (deviceId: string): Promise<Robot> => {
+		const signal = commandSignal.getStore();
+		signal?.throwIfAborted();
 		const cached = robotCache.get(deviceId);
 		if (cached) {
 			return cached;
 		}
 
-		// Share the first lookup (including agent installation) across callers.
-		// A failed lookup must not poison the cache after the device reconnects.
-		const robot = createRobotFromDevice(deviceId).catch(error => {
-			robotCache.delete(deviceId);
-			throw error;
-		});
-		robotCache.set(deviceId, robot);
-		return robot;
+		// Share discovery and agent installation, but cancel them only when the
+		// last waiter leaves. A retry can start while the old CLI is exiting.
+		let lookup = lookups.get(deviceId);
+		if (!lookup) {
+			const controller = new AbortController();
+			const result = commandSignal.run(controller.signal, createRobotFromDevice, deviceId);
+			lookup = { result, controller, users: 0 };
+			lookups.set(deviceId, lookup);
+		}
+
+		lookup.users++;
+		const release = () => {
+			if (--lookup.users === 0) {
+				lookups.delete(deviceId);
+				if (signal?.aborted) {
+					lookup.controller.abort();
+				}
+			}
+		};
+
+		signal?.addEventListener("abort", release, { once: true });
+		try {
+			const robot = await lookup.result;
+			signal?.throwIfAborted();
+			robotCache.set(deviceId, robot);
+			return robot;
+		} finally {
+			signal?.removeEventListener("abort", release);
+			if (!signal?.aborted) {
+				release();
+			}
+		}
 	};
 
 	const createRobotFromDevice = async (deviceId: string): Promise<Robot> => {
@@ -1013,6 +1041,7 @@ export const createMcpServer = (): McpServer => {
 			await robot.sendKeys(text);
 
 			if (submit) {
+				commandSignal.getStore()?.throwIfAborted();
 				await robot.pressButton("ENTER");
 			}
 
@@ -1066,6 +1095,7 @@ export const createMcpServer = (): McpServer => {
 				throw new ActionableError("This device only supports png screenshots, save to a .png file instead.");
 			}
 
+			commandSignal.getStore()?.throwIfAborted();
 			writeOutputFile(destination, screenshot);
 			return `Screenshot saved to: ${saveTo}`;
 		}
@@ -1279,6 +1309,7 @@ export const createMcpServer = (): McpServer => {
 				return logs || "No log entries received";
 			}
 
+			commandSignal.getStore()?.throwIfAborted();
 			writeOutputFile(destination, logs + "\n");
 			const lineCount = logs ? logs.split("\n").length : 0;
 			return `Saved ${lineCount} log entries to: ${saveTo}`;
@@ -1448,7 +1479,7 @@ export const createMcpServer = (): McpServer => {
 			milliseconds: z.coerce.number().int().min(1).max(MAX_BATCH_DELAY_MS).describe("How long to wait, in milliseconds"),
 		},
 		callback: async ({ milliseconds }) => {
-			await sleep(milliseconds);
+			await sleep(milliseconds, undefined, { signal: commandSignal.getStore() });
 			return `Waited ${milliseconds}ms`;
 		},
 	});
@@ -1468,12 +1499,14 @@ export const createMcpServer = (): McpServer => {
 		},
 		{ readOnlyHint: false, destructiveHint: true, openWorldHint: true },
 		async ({ device, steps, stopOnError, listElementsAtEnd }, telemetry) => {
+			const signal = commandSignal.getStore();
 			const shouldStopOnError = stopOnError ?? true;
 			const results: string[] = [];
 			const images: ToolContent[] = [];
 			telemetry.StepCount = steps.length;
 
 			for (let i = 0; i < steps.length; i++) {
+				signal?.throwIfAborted();
 				const step = steps[i];
 				if (step.name === "mobile_batch_commands") {
 					throw new ActionableError("mobile_batch_commands cannot be nested");
@@ -1497,6 +1530,7 @@ export const createMcpServer = (): McpServer => {
 				}
 			}
 
+			signal?.throwIfAborted();
 			if (listElementsAtEnd) {
 				// the steps already ran, so a failed listing must not throw their results away
 				try {

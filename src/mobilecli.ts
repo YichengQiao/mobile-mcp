@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, sep } from "node:path";
@@ -71,6 +72,10 @@ const READ_TIMEOUT_MS = 30000;
 const COMMAND_TIMEOUT_MS = 180000;
 export const INSTALL_TIMEOUT_MS = 300000;
 
+// A cached MobileDevice can serve concurrent tools. Never store a caller's
+// cancellation signal on the shared device or its Mobilecli instance.
+export const commandSignal = new AsyncLocalStorage<AbortSignal>();
+
 export class MobilecliTimeoutError extends ActionableError {
 	constructor(timeoutMs: number) {
 		super(`mobilecli timed out after ${timeoutMs / 1000}s. Check the device state before retrying.`);
@@ -98,6 +103,7 @@ export class Mobilecli {
 	}
 
 	public spawnCommand(args: string[], captureOutput = false): ChildProcess {
+		commandSignal.getStore()?.throwIfAborted();
 		const binaryPath = this.getPath();
 		return spawn(binaryPath, args, {
 			stdio: ["ignore", captureOutput ? "pipe" : "ignore", captureOutput ? "pipe" : "ignore"],
@@ -106,12 +112,14 @@ export class Mobilecli {
 
 	public executeCommandBuffer(args: string[], timeoutMs = READ_TIMEOUT_MS): Promise<Buffer> {
 		return new Promise((resolve, reject) => {
+			const signal = commandSignal.getStore();
+			signal?.throwIfAborted();
 			const child = execFile(this.getPath(), args, {
 				encoding: "buffer",
 				maxBuffer: MAX_BUFFER_SIZE,
 				windowsHide: true,
 			}, (error, stdout) => {
-				clearTimeout(deadline);
+				cleanup();
 				if (error) {
 					// agent status can return usable JSON with a non-zero exit code.
 					reject(Object.assign(error, { stdout }));
@@ -123,8 +131,9 @@ export class Mobilecli {
 
 			// A child can handle SIGTERM for another minute, or exit while a
 			// descendant holds its output pipes. Neither should delay the caller.
-			const deadline = setTimeout(() => {
-				reject(new MobilecliTimeoutError(timeoutMs));
+			const stop = (reason: unknown) => {
+				cleanup();
+				reject(reason);
 				child.stdout?.destroy();
 				child.stderr?.destroy();
 				if (child.exitCode !== null || child.signalCode !== null) {
@@ -135,7 +144,15 @@ export class Mobilecli {
 				const force = setTimeout(() => child.kill("SIGKILL"), 1000);
 				force.unref();
 				child.once("exit", () => clearTimeout(force));
-			}, timeoutMs);
+			};
+
+			const onAbort = () => stop(signal?.reason);
+			const deadline = setTimeout(() => stop(new MobilecliTimeoutError(timeoutMs)), timeoutMs);
+			const cleanup = () => {
+				clearTimeout(deadline);
+				signal?.removeEventListener("abort", onAbort);
+			};
+			signal?.addEventListener("abort", onAbort, { once: true });
 		});
 	}
 
@@ -229,6 +246,7 @@ export class Mobilecli {
 	}
 
 	spawnRemoteLogin(): ChildProcess {
+		commandSignal.getStore()?.throwIfAborted();
 		const binaryPath = this.getPath();
 		return spawn(binaryPath, ["auth", "login", "--provider", "mobilenext"], {
 			stdio: ["ignore", "pipe", "pipe"],
