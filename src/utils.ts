@@ -1,7 +1,8 @@
 import path from "node:path";
 import os from "node:os";
 import fs from "node:fs";
-import { ActionableError } from "./robot";
+import { randomBytes } from "node:crypto";
+import { ActionableError, LaunchAppOptions } from "./robot";
 
 export function validatePackageName(packageName: string): void {
 	// iOS bundle identifiers (which flow through this same "packageName" parameter
@@ -9,6 +10,15 @@ export function validatePackageName(packageName: string): void {
 	// format, e.g. "com.some-company.app".
 	if (!/^[a-zA-Z0-9._-]+$/.test(packageName)) {
 		throw new ActionableError(`Invalid package name: "${packageName}"`);
+	}
+}
+
+// the legacy robots don't pass anything to the app process, only mobilecli does
+export function rejectLaunchArgumentsAndEnvironment(options: LaunchAppOptions): void {
+	const hasArguments = (options.arguments ?? []).length > 0;
+	const hasEnvironment = Object.keys(options.environment ?? {}).length > 0;
+	if (hasArguments || hasEnvironment) {
+		throw new ActionableError("Launch arguments and environment are not supported with MOBILEMCP_LEGACY_ROBOT=1");
 	}
 }
 
@@ -37,11 +47,21 @@ function resolveRoot(root: string): string {
 	}
 }
 
+// the filesystem root, the home directory, or anything above it would make
+// almost every file the user owns writable, so it is never an implicit root
+function isTooBroadToAllow(dir: string): boolean {
+	const resolvedDir = resolveRoot(dir);
+	const home = resolveRoot(os.homedir());
+	return resolvedDir === home || isPathUnderRoot(home, resolvedDir);
+}
+
 function getAllowedRoots(): string[] {
-	const roots = [
-		os.tmpdir(),
-		process.cwd(),
-	];
+	const roots = [os.tmpdir()];
+
+	if (!isTooBroadToAllow(process.cwd())) {
+		roots.push(process.cwd());
+	}
+
 
 	// macOS /tmp is a symlink to /private/tmp, add both to be safe
 	if (process.platform === "darwin") {
@@ -65,7 +85,7 @@ function isPathUnderRoot(filePath: string, root: string): boolean {
 		return false;
 	}
 
-	if (relative.startsWith("..")) {
+	if (relative === ".." || relative.startsWith(`..${path.sep}`)) {
 		return false;
 	}
 
@@ -79,20 +99,31 @@ export function validateFileExtension(filePath: string, allowedExtensions: strin
 	}
 }
 
-function resolveWithSymlinks(filePath: string): string {
-	const resolved = path.resolve(filePath);
-	const dir = path.dirname(resolved);
-	const filename = path.basename(resolved);
-
+// Ask the OS where the parent directory really is, instead of predicting it:
+// realpathSync.native follows every symlink and `..` exactly as the write will
+// (plain realpathSync collapses `..` lexically first, which a symlink can abuse).
+// The final component is kept as-is - writeOutputFile and moveOutputFile rename
+// over it, so a link there is replaced rather than followed.
+function resolveOutputPath(filePath: string): string {
+	const dir = path.dirname(filePath);
+	let realDir: string;
 	try {
-		return path.join(fs.realpathSync(dir), filename);
-	} catch {
-		return resolved;
+		realDir = fs.realpathSync.native(dir);
+	} catch (error: any) {
+		if (error.code === "ELOOP") {
+			throw new ActionableError(`"${filePath}" has too many levels of symbolic links.`);
+		}
+
+		throw new ActionableError(`"${dir}" does not exist or is not a directory.`);
 	}
+
+	return path.join(realDir, path.basename(filePath));
 }
 
-export function validateOutputPath(filePath: string): void {
-	const resolved = resolveWithSymlinks(filePath);
+// returns the resolved path; write to it, not to `filePath`, so the file lands
+// exactly where it was checked
+export function validateOutputPath(filePath: string): string {
+	const resolved = resolveOutputPath(filePath);
 	const allowedRoots = getAllowedRoots();
 	const isWindows = process.platform === "win32";
 
@@ -107,7 +138,91 @@ export function validateOutputPath(filePath: string): void {
 	if (!isAllowed) {
 		const dir = path.dirname(resolved);
 		throw new ActionableError(
-			`"${dir}" is not in the list of allowed directories. Allowed directories include the current directory and the temp directory on this host.`
+			`"${dir}" is not in the list of allowed directories. Allowed directories: ${allowedRoots.join(", ")}.`
 		);
 	}
+
+	return resolved;
+}
+
+// a sibling of `to` with an unguessable name, created with O_EXCL ("wx"), so a
+// file or link planted there makes the write fail instead of redirecting it
+function partialPathFor(to: string): string {
+	return path.join(path.dirname(to), `.${path.basename(to)}.${randomBytes(8).toString("hex")}.partial`);
+}
+
+// write next to `filePath` and rename over it: rename replaces whatever sits at
+// `filePath` (a symlink, a hard link, a regular file) instead of writing through
+// it, so a link can never point the write at another file
+export function writeOutputFile(filePath: string, data: string | Buffer): void {
+	const partial = partialPathFor(filePath);
+	const existing = fs.lstatSync(filePath, { throwIfNoEntry: false });
+	try {
+		// 0600 while half-written; a link at `filePath` is replaced, so only a
+		// regular file there passes its mode on to the new file
+		fs.writeFileSync(partial, data, { flag: "wx", mode: 0o600 });
+		if (existing?.isFile()) {
+			fs.chmodSync(partial, existing.mode & 0o777);
+		}
+
+		fs.renameSync(partial, filePath);
+	} catch (error) {
+		fs.rmSync(partial, { force: true });
+		throw error;
+	}
+}
+
+// a fresh 0700 directory nobody else can plant a symlink in, for files written
+// by mobilecli rather than by us
+export function createPrivateOutputPath(filename: string): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mobile-mcp-"));
+	return path.join(dir, filename);
+}
+
+// rename replaces a symlink at `to` instead of following it. Across filesystems
+// rename fails with EXDEV, so copy next to `to` first (COPYFILE_EXCL refuses an
+// existing path) and rename that over `to`, keeping `to` intact if the copy fails
+export function moveOutputFile(from: string, to: string): void {
+	try {
+		fs.renameSync(from, to);
+		return;
+	} catch (error: any) {
+		if (error.code !== "EXDEV") {
+			throw error;
+		}
+
+	}
+
+	const partial = partialPathFor(to);
+	try {
+		fs.copyFileSync(from, partial, fs.constants.COPYFILE_EXCL);
+		fs.renameSync(partial, to);
+	} catch (error) {
+		fs.rmSync(partial, { force: true });
+		throw error;
+	}
+
+	fs.rmSync(from);
+}
+
+// moves a finished recording from its private directory to the requested
+// output; returns an error message when that fails, so stop can report it
+export function finishRecording(recordingPath: string, outputPath: string): string | undefined {
+	if (!fs.existsSync(recordingPath)) {
+		return "mobilecli did not produce a recording";
+	}
+
+	if (recordingPath === outputPath) {
+		return undefined;
+	}
+
+	try {
+		moveOutputFile(recordingPath, validateOutputPath(outputPath));
+	} catch (error: any) {
+		// keep the private directory, the recording is still in it
+		return error.message;
+	}
+
+	fs.rmSync(path.dirname(recordingPath), { recursive: true, force: true });
+	return undefined;
 }

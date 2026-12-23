@@ -1,5 +1,7 @@
 import { Mobilecli } from "./mobilecli";
-import { ActionableError, Button, FoldPosture, InstalledApp, Orientation, Robot, ScreenElement, ScreenSize, ScreenshotOptions, SwipeDirection } from "./robot";
+import { ActionableError, Button, FoldPosture, ForegroundApp, GesturePoint, InstalledApp, LaunchAppOptions, Orientation, Robot, ScreenElement, ScreenSize, ScreenshotOptions, SwipeDirection } from "./robot";
+
+import { XMLParser } from "fast-xml-parser";
 
 interface InstalledAppsResponse {
 	status: "ok",
@@ -56,6 +58,7 @@ interface DumpUIResponse {
 	// device screen is off or locked, so neither level can be relied on.
 	data?: {
 		elements?: UIElementResponse[];
+		rawData?: unknown;
 	};
 }
 
@@ -64,6 +67,7 @@ interface ForegroundAppResponse {
 	data: {
 		packageName: string;
 		appName?: string;
+		activity?: string;
 	};
 }
 
@@ -103,6 +107,43 @@ const flattenUIElement = (element: UIElementResponse): ScreenElement[] => {
 	return [screenElement, ...element.children.flatMap(child => flattenUIElement(child))];
 };
 
+// mobilecli rejects fractional coordinates ("x and y must be integers")
+const formatGesturePoint = (point: GesturePoint): string => {
+	if ("ref" in point) {
+		return point.ref;
+	}
+
+	return `${Math.round(point.x)},${Math.round(point.y)}`;
+};
+
+// When the Android device server is unavailable, mobilecli falls back to
+// UiAutomator. Keep its native attributes and the device server's array shape.
+const parseUiAutomatorHierarchy = (rawData: string): unknown => {
+	// Some Android versions append a status line directly after the closing tag.
+	const xml = rawData.replace(/<\/hierarchy>\s*UI hier(?:chary|archy) dumped to: .*\s*$/, "</hierarchy>");
+	const parser = new XMLParser({
+		ignoreDeclaration: true,
+		ignoreAttributes: false,
+		attributeNamePrefix: "",
+		trimValues: false,
+		// Android writes a newline inside an attribute as &#10;
+		htmlEntities: true,
+		updateTag: name => name === "node" ? "children" : name,
+		isArray: name => name === "children",
+	});
+
+	try {
+		const { children, ...attributes } = parser.parse(xml, true).hierarchy;
+		if (Array.isArray(children)) {
+			return { hierarchy: children, ...attributes };
+		}
+	} catch {
+		// Parser errors can include text from the screen.
+	}
+
+	throw new ActionableError("Could not read the Android UiAutomator hierarchy. Retry the screen dump");
+};
+
 export class MobileDevice implements Robot {
 
 	private mobilecli: Mobilecli;
@@ -114,6 +155,11 @@ export class MobileDevice implements Robot {
 	private runCommand(args: string[]): string {
 		const fullArgs = [...args, "--device", this.deviceId];
 		return this.mobilecli.executeCommand(fullArgs);
+	}
+
+	// user text goes after "--" so values like "-5" or "- item" are not parsed as mobilecli flags
+	private runCommandWithText(args: string[], text: string): string {
+		return this.mobilecli.executeCommand([...args, "--device", this.deviceId, "--", text]);
 	}
 
 	private runJsonCommand<T>(args: string[]): T {
@@ -196,6 +242,11 @@ export class MobileDevice implements Robot {
 			fullArgs.push("--quality", `${options.quality}`);
 		}
 
+		if (options?.clip !== undefined) {
+			const { x, y, width, height } = options.clip;
+			fullArgs.push("--clip", `${Math.round(x)},${Math.round(y)},${Math.round(width)},${Math.round(height)}`);
+		}
+
 		if (options?.maxSize !== undefined) {
 			fullArgs.push("--max-size", `${options.maxSize}`);
 		}
@@ -215,18 +266,32 @@ export class MobileDevice implements Robot {
 		})) as InstalledApp[];
 	}
 
-	public async getForegroundApp(): Promise<InstalledApp> {
+	public async getForegroundApp(): Promise<ForegroundApp> {
 		const response = this.runJsonCommand<ForegroundAppResponse>(["apps", "foreground"]);
-		return {
+		const app: ForegroundApp = {
 			appName: response.data.appName || response.data.packageName,
 			packageName: response.data.packageName,
 		};
+
+		if (response.data.activity) {
+			app.activity = response.data.activity;
+		}
+
+		return app;
 	}
 
-	public async launchApp(packageName: string, locale?: string): Promise<void> {
+	public async launchApp(packageName: string, options: LaunchAppOptions = {}): Promise<void> {
 		const args = ["apps", "launch", packageName];
-		if (locale) {
-			args.push("--locale", locale);
+		if (options.locale) {
+			args.push("--locale", options.locale);
+		}
+
+		for (const argument of options.arguments ?? []) {
+			args.push(`--arg=${argument}`);
+		}
+
+		for (const [key, value] of Object.entries(options.environment ?? {})) {
+			args.push("--env", `${key}=${value}`);
 		}
 
 		this.runCommand(args);
@@ -234,6 +299,10 @@ export class MobileDevice implements Robot {
 
 	public async terminateApp(packageName: string): Promise<void> {
 		this.runCommand(["apps", "terminate", packageName]);
+	}
+
+	public async clearAppData(packageName: string): Promise<void> {
+		this.runCommand(["apps", "clear", packageName]);
 	}
 
 	public async installApp(path: string): Promise<void> {
@@ -249,7 +318,12 @@ export class MobileDevice implements Robot {
 	}
 
 	public async sendKeys(text: string): Promise<void> {
-		this.runCommand(["io", "text", text]);
+		this.runCommandWithText(["io", "text"], text);
+	}
+
+	public async fillText(text: string): Promise<void> {
+		// "--" keeps text such as "--help" from being parsed as a mobilecli option
+		this.mobilecli.executeCommand(["io", "fill", "--device", this.deviceId, "--", text]);
 	}
 
 	public async pressButton(button: Button): Promise<void> {
@@ -266,21 +340,21 @@ export class MobileDevice implements Robot {
 	}
 
 	public async doubleTap(x: number, y: number): Promise<void> {
-		// TODO: should move into mobilecli itself as "io doubletap"
-		await this.tap(x, y);
-		await this.tap(x, y);
+		// parse the response, older mobilecli versions print help and exit 0 on unknown commands
+		this.runJsonCommand<unknown>(["io", "doubletap", `${Math.round(x)},${Math.round(y)}`]);
 	}
 
 	public async doubleTapByRef(ref: string): Promise<void> {
-		// resolve the ref once: two "io tap @ref" calls would each dump the ui again and miss the double-tap window
-		const elements = await this.getElementsOnScreen();
-		const element = elements.find(candidate => candidate.ref === ref);
-		if (!element) {
-			throw new ActionableError(`Element ${ref} was not found on the current screen. Call mobile_list_elements_on_screen again to get fresh refs`);
+		this.runJsonCommand<unknown>(["io", "doubletap", ref]);
+	}
+
+	public async drag(from: GesturePoint, to: GesturePoint, hold?: number): Promise<void> {
+		const args = ["io", "drag", `${formatGesturePoint(from)},${formatGesturePoint(to)}`];
+		if (hold) {
+			args.push("--hold", `${Math.round(hold)}`);
 		}
 
-		const { x, y, width, height } = element.rect;
-		await this.doubleTap(x + width / 2, y + height / 2);
+		this.runJsonCommand<unknown>(args);
 	}
 
 	public async longPress(x: number, y: number, duration: number): Promise<void> {
@@ -301,6 +375,22 @@ export class MobileDevice implements Robot {
 		}
 
 		return elements.flatMap(element => flattenUIElement(element));
+	}
+
+	public async getRawUIHierarchy(): Promise<unknown> {
+		const response = this.runJsonCommand<DumpUIResponse>(["dump", "ui", "--format", "raw", "--full"]);
+		const rawData = response.data?.rawData;
+
+		if (rawData === undefined || rawData === null) {
+			throw new ActionableError("No raw UI hierarchy was returned for this device. Its screen may be off or locked, or the installed mobilecli version may not support raw UI dumps");
+		}
+
+		// iOS returns an object. Android returns a JSON or XML string.
+		if (typeof rawData === "string") {
+			return rawData.trimStart().startsWith("<") ? parseUiAutomatorHierarchy(rawData) : JSON.parse(rawData);
+		}
+
+		return rawData;
 	}
 
 	public async setOrientation(orientation: Orientation): Promise<void> {
@@ -331,7 +421,7 @@ export class MobileDevice implements Robot {
 	}
 
 	public async setClipboard(text: string): Promise<void> {
-		this.runCommand(["io", "clipboard", "set", text]);
+		this.runCommandWithText(["io", "clipboard", "set"], text);
 	}
 
 	public getLogs(limit: number, filters: string[], timeoutMs: number): Promise<string> {

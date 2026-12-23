@@ -2,7 +2,7 @@
   "name": "@mobilenext/mobile-mcp",
   "mcpName": "io.github.mobile-next/mobile-mcp",
   "version": "0.0.1",
-  "description": "Mobile MCP",
+  "description": "Lets AI agents drive iOS and Android apps: tap, swipe, type, list elements on screen, take screenshots, install and launch apps, and read device logs and crash reports. Works on simulators, emulators, real devices and Mobile Next cloud devices.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/mobile-next/mobile-mcp.git"
@@ -25,14 +25,16 @@
     "lib"
   ],
   "dependencies": {
-    "@modelcontextprotocol/express": "2.0.0",
-    "@modelcontextprotocol/node": "2.0.0",
-    "@modelcontextprotocol/server": "2.0.0",
+    "@clack/prompts": "^0.9.1",
+    "@modelcontextprotocol/express": "2.0.2",
+    "@modelcontextprotocol/node": "^2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "add-mcp": "^2.6.0",
     "ajv": "^8.18.0",
     "commander": "14.0.0",
     "express": "5.1.0",
-    "fast-xml-parser": "5.8.0",
-    "mobilewright": "0.0.65",
+    "fast-xml-parser": "5.12.1",
+    "mobilewright": "^1.3.0",
     "qs": "^6.15.0",
     "zod": "^4.2.0",
     "zod-to-json-schema": "3.25.0"
@@ -42,14 +44,14 @@
     "@eslint/js": "^9.19.0",
     "@modelcontextprotocol/client": "^2.3.1",
     "@playwright/test": "^1.49.0",
-    "@stylistic/eslint-plugin": "^3.0.1",
+    "@stylistic/eslint-plugin": "^6.0.1",
     "@types/commander": "^2.12.0",
     "@types/express": "^5.0.3",
     "@types/node": "^22.13.10",
-    "@typescript-eslint/eslint-plugin": "^8.28.0",
-    "@typescript-eslint/parser": "^8.26.1",
-    "@typescript-eslint/utils": "^8.26.1",
-    "c8": "^10.1.3",
+    "@typescript-eslint/eslint-plugin": "^8.73.0",
+    "@typescript-eslint/parser": "^8.73.0",
+    "@typescript-eslint/utils": "^8.73.0",
+    "c8": "^12.0.0",
     "eslint": "^9.19.0",
     "eslint-plugin": "^1.0.1",
     "eslint-plugin-import": "^2.31.0",
@@ -68,5 +70,11 @@
   "bugs": {
     "url": "https://github.com/mobile-next/mobile-mcp/issues"
   },
-  "homepage": "https://github.com/mobile-next/mobile-mcp#readme"
+  "homepage": "https://github.com/mobile-next/mobile-mcp#readme",
+  "overrides": {
+    "test-exclude": {
+      "glob": "^15.0.0",
+      "minimatch": "^11.0.9"
+    }
+  }
 }
