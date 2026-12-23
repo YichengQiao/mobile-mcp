@@ -2,7 +2,7 @@ import { test, expect } from "@playwright/test";
 import { EventEmitter } from "node:events";
 
 import { MobileDevice } from "../src/mobile-device";
-import { ActionableError } from "../src/robot";
+import { ActionableError, ScreenshotOptions } from "../src/robot";
 
 function createMockMobileDevice(mockResponse: string): { device: MobileDevice; calls: string[][] } {
 	const device = new MobileDevice("test-device");
@@ -16,7 +16,41 @@ function createMockMobileDevice(mockResponse: string): { device: MobileDevice; c
 	return { device, calls };
 }
 
+// what mobilecli prints after a gesture went through
+const GESTURE_OK = JSON.stringify({ status: "ok" });
+
+// mobilecli releases that predate a command print their help and exit 0 instead of failing
+const HELP_FROM_AN_OLDER_MOBILECLI = "Perform input/output operations like tapping\n\nUsage:\n  mobilecli io [command]\n";
+
 test.describe("MobileDevice", () => {
+
+	test.describe("screenshot", () => {
+
+		const screenshotArgumentsFor = async (options: ScreenshotOptions): Promise<string[]> => {
+			const device = new MobileDevice("test-device");
+			const calls: string[][] = [];
+			(device as any).mobilecli.executeCommandBuffer = function(args: string[]): Buffer {
+				calls.push(args);
+				return Buffer.alloc(0);
+			};
+
+			await device.getScreenshot(options);
+			return calls[0];
+		};
+
+		test("getScreenshot should pass a rounded clip region to mobilecli", async () => {
+			const args = await screenshotArgumentsFor({ clip: { x: 60.4, y: 740, width: 864.6, height: 1000 } });
+
+			expect(args).toContain("--clip");
+			expect(args[args.indexOf("--clip") + 1]).toBe("60,740,865,1000");
+		});
+
+		test("getScreenshot should not clip when no region is given", async () => {
+			const args = await screenshotArgumentsFor({ maxSize: 512 });
+
+			expect(args).not.toContain("--clip");
+		});
+	});
 
 	test.describe("coordinate rounding", () => {
 
@@ -83,27 +117,91 @@ test.describe("MobileDevice", () => {
 			expect(calls[0]).toEqual(["io", "longpress", "@e5", "--duration", "800", "--device", "test-device"]);
 		});
 
-		test("doubleTapByRef should resolve the ref once and tap the element center twice", async () => {
-			const dump = { status: "ok", data: { elements: [
-				{ ref: "@e1", type: "Button", label: "+", rect: { x: 100, y: 200, width: 40, height: 60 } },
-			] } };
-			const { device, calls } = createMockMobileDevice(JSON.stringify(dump));
-			await device.doubleTapByRef("@e1");
+		test("doubleTap should send one native mobilecli io doubletap with rounded coordinates", async () => {
+			const { device, calls } = createMockMobileDevice(GESTURE_OK);
+			await device.doubleTap(119.6, 230.2);
 
-			expect(calls).toEqual([
-				["dump", "ui", "--device", "test-device"],
-				["io", "tap", "120,230", "--device", "test-device"],
-				["io", "tap", "120,230", "--device", "test-device"],
-			]);
+			expect(calls).toEqual([["io", "doubletap", "120,230", "--device", "test-device"]]);
 		});
 
-		test("doubleTapByRef should raise an actionable error for a ref that is not on screen", async () => {
-			const { device, calls } = createMockMobileDevice(JSON.stringify({ status: "ok", data: { elements: [] } }));
-			const pending = device.doubleTapByRef("@e9");
+		test("doubleTapByRef should pass the element ref to mobilecli io doubletap", async () => {
+			const { device, calls } = createMockMobileDevice(GESTURE_OK);
+			await device.doubleTapByRef("@e1");
 
-			await expect(pending).rejects.toThrow(ActionableError);
-			await expect(pending).rejects.toThrow(/@e9 was not found on the current screen/);
-			expect(calls).toEqual([["dump", "ui", "--device", "test-device"]]);
+			expect(calls).toEqual([["io", "doubletap", "@e1", "--device", "test-device"]]);
+		});
+
+		test("drag should send rounded coordinates to mobilecli io drag", async () => {
+			const { device, calls } = createMockMobileDevice(GESTURE_OK);
+			await device.drag({ x: 10.4, y: 20.6 }, { x: 300, y: 400 });
+
+			expect(calls).toEqual([["io", "drag", "10,21,300,400", "--device", "test-device"]]);
+		});
+
+		test("drag should accept element refs, mixed with coordinates", async () => {
+			const { device, calls } = createMockMobileDevice(GESTURE_OK);
+			await device.drag({ ref: "@e1" }, { ref: "@e2" });
+			await device.drag({ ref: "@e1" }, { x: 300, y: 400 });
+
+			expect(calls[0]).toEqual(["io", "drag", "@e1,@e2", "--device", "test-device"]);
+			expect(calls[1]).toEqual(["io", "drag", "@e1,300,400", "--device", "test-device"]);
+		});
+
+		test("drag should pass a rounded hold time when one is given", async () => {
+			const { device, calls } = createMockMobileDevice(GESTURE_OK);
+			await device.drag({ ref: "@e1" }, { ref: "@e2" }, 499.6);
+
+			expect(calls[0]).toEqual(["io", "drag", "@e1,@e2", "--hold", "500", "--device", "test-device"]);
+		});
+	});
+
+	test.describe("getRawUIHierarchy", () => {
+		function mockRawDump(rawData: unknown) {
+			return createMockMobileDevice(JSON.stringify({ status: "ok", data: { rawData } }));
+		}
+
+		test("should preserve Android device server JSON and iOS objects", async () => {
+			const android = { hierarchy: [{ text: "007", enabled: true }] };
+			const ios = { type: "XCUIElementTypeApplication", children: [] };
+			await expect(mockRawDump(JSON.stringify(android)).device.getRawUIHierarchy()).resolves.toEqual(android);
+			await expect(mockRawDump(ios).device.getRawUIHierarchy()).resolves.toEqual(ios);
+		});
+
+		test("should keep the full UiAutomator tree without the adb status line", async () => {
+			const xml = "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>" +
+				'<hierarchy rotation="0"><node text="" bounds="[0,0][50,80]">' +
+				'<node text=" 007 " /><node text="A &amp; B" resource-id="app:id/name" />' +
+				"</node></hierarchy>UI hierchary dumped to: /dev/tty\n";
+			const { device, calls } = mockRawDump(xml);
+
+			await expect(device.getRawUIHierarchy()).resolves.toEqual({
+				rotation: "0",
+				hierarchy: [{
+					text: "", bounds: "[0,0][50,80]",
+					children: [{ text: " 007 " }, { "text": "A & B", "resource-id": "app:id/name" }],
+				}],
+			});
+			expect(calls[0]).toEqual(["dump", "ui", "--format", "raw", "--full", "--device", "test-device"]);
+		});
+
+		test("should keep a single XML child in an array without a status line", async () => {
+			const { device } = mockRawDump('  <hierarchy><node index="0"><node text="false" /></node></hierarchy>');
+			await expect(device.getRawUIHierarchy()).resolves.toEqual({
+				hierarchy: [{ index: "0", children: [{ text: "false" }] }],
+			});
+		});
+
+		test("should decode numeric character references in XML attributes", async () => {
+			const { device } = mockRawDump('<hierarchy><node text="first&#10;second &#x41; &amp;#10;" /></hierarchy>');
+			await expect(device.getRawUIHierarchy()).resolves.toEqual({
+				hierarchy: [{ text: "first\nsecond A &#10;" }],
+			});
+		});
+
+		test("should reject malformed or unrelated XML", async () => {
+			for (const xml of ["<hierarchy><node></hierarchy>", "<error />"]) {
+				await expect(mockRawDump(xml).device.getRawUIHierarchy()).rejects.toThrow(ActionableError);
+			}
 		});
 	});
 
@@ -163,6 +261,34 @@ test.describe("MobileDevice", () => {
 			expect(calls[0]).toEqual(["apps", "foreground", "--device", "test-device"]);
 			expect(app).toEqual({ appName: "com.example.app", packageName: "com.example.app" });
 		});
+
+		test("getForegroundApp should include the focused activity reported by mobilecli", async () => {
+			const { device } = createMockMobileDevice(JSON.stringify({ status: "ok", data: { packageName: "com.android.settings", appName: "Settings", activity: "com.android.settings.SubSettings" } }));
+			const app = await device.getForegroundApp();
+
+			expect(app).toEqual({ appName: "Settings", packageName: "com.android.settings", activity: "com.android.settings.SubSettings" });
+		});
+	});
+
+	test.describe("gestures an older mobilecli does not know", () => {
+
+		test("doubleTap should fail instead of reporting a tap that never happened", async () => {
+			const { device } = createMockMobileDevice(HELP_FROM_AN_OLDER_MOBILECLI);
+
+			await expect(device.doubleTap(10, 20)).rejects.toThrow(ActionableError);
+		});
+
+		test("doubleTapByRef should fail instead of reporting a tap that never happened", async () => {
+			const { device } = createMockMobileDevice(HELP_FROM_AN_OLDER_MOBILECLI);
+
+			await expect(device.doubleTapByRef("@e1")).rejects.toThrow(ActionableError);
+		});
+
+		test("drag should fail instead of reporting a drag that never happened", async () => {
+			const { device } = createMockMobileDevice(HELP_FROM_AN_OLDER_MOBILECLI);
+
+			await expect(device.drag({ ref: "@e1" }, { ref: "@e2" })).rejects.toThrow(ActionableError);
+		});
 	});
 
 	test.describe("fold", () => {
@@ -179,6 +305,43 @@ test.describe("MobileDevice", () => {
 			await device.fold(120);
 
 			expect(calls[0]).toEqual(["device", "fold", "120", "--device", "test-device"]);
+		});
+	});
+
+	test.describe("clear app data", () => {
+
+		test("clearAppData should call mobilecli apps clear with the package", async () => {
+			const { device, calls } = createMockMobileDevice("");
+			await device.clearAppData("com.example.app");
+
+			expect(calls[0]).toEqual(["apps", "clear", "com.example.app", "--device", "test-device"]);
+		});
+	});
+
+	test.describe("launch app", () => {
+
+		test("launchApp without options should call mobilecli apps launch with only the package", async () => {
+			const { device, calls } = createMockMobileDevice("");
+			await device.launchApp("com.example.app");
+
+			expect(calls[0]).toEqual(["apps", "launch", "com.example.app", "--device", "test-device"]);
+		});
+
+		test("launchApp should pass locale, each argument and each environment variable to mobilecli", async () => {
+			const { device, calls } = createMockMobileDevice("");
+			await device.launchApp("com.example.app", {
+				locale: "fr-FR",
+				arguments: ["-FeatureX", "YES"],
+				environment: { API_URL: "https://staging.example.com/?a=b" },
+			});
+
+			expect(calls[0]).toEqual([
+				"apps", "launch", "com.example.app",
+				"--locale", "fr-FR",
+				"--arg=-FeatureX", "--arg=YES",
+				"--env", "API_URL=https://staging.example.com/?a=b",
+				"--device", "test-device",
+			]);
 		});
 	});
 
@@ -199,6 +362,47 @@ test.describe("MobileDevice", () => {
 		});
 	});
 
+	test.describe("sendKeys", () => {
+
+		test("sendKeys should call mobilecli io text with the text after --", async () => {
+			const { device, calls } = createMockMobileDevice("");
+			await device.sendKeys("hello");
+
+			expect(calls[0]).toEqual(["io", "text", "--device", "test-device", "--", "hello"]);
+		});
+
+		test("sendKeys should not let text that starts with a dash be parsed as a flag", async () => {
+			const { device, calls } = createMockMobileDevice("");
+			await device.sendKeys("- buy milk");
+
+			expect(calls[0]).toEqual(["io", "text", "--device", "test-device", "--", "- buy milk"]);
+		});
+	});
+
+	test.describe("fillText", () => {
+
+		test("fillText should call mobilecli io fill with the text", async () => {
+			const { device, calls } = createMockMobileDevice("");
+			await device.fillText("hello");
+
+			expect(calls[0]).toEqual(["io", "fill", "--device", "test-device", "--", "hello"]);
+		});
+
+		test("fillText with an empty string should pass it through to clear the field", async () => {
+			const { device, calls } = createMockMobileDevice("");
+			await device.fillText("");
+
+			expect(calls[0]).toEqual(["io", "fill", "--device", "test-device", "--", ""]);
+		});
+
+		test("fillText should pass option-like text after -- so mobilecli does not parse it as a flag", async () => {
+			const { device, calls } = createMockMobileDevice("");
+			await device.fillText("--help");
+
+			expect(calls[0]).toEqual(["io", "fill", "--device", "test-device", "--", "--help"]);
+		});
+	});
+
 	test.describe("clipboard", () => {
 
 		test("getClipboard should call mobilecli io clipboard get and return the text", async () => {
@@ -213,7 +417,14 @@ test.describe("MobileDevice", () => {
 			const { device, calls } = createMockMobileDevice("");
 			await device.setClipboard("hello");
 
-			expect(calls[0]).toEqual(["io", "clipboard", "set", "hello", "--device", "test-device"]);
+			expect(calls[0]).toEqual(["io", "clipboard", "set", "--device", "test-device", "--", "hello"]);
+		});
+
+		test("setClipboard should pass text that starts with a dash after --", async () => {
+			const { device, calls } = createMockMobileDevice("");
+			await device.setClipboard("-5");
+
+			expect(calls[0]).toEqual(["io", "clipboard", "set", "--device", "test-device", "--", "-5"]);
 		});
 	});
 

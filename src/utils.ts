@@ -1,7 +1,8 @@
 import path from "node:path";
 import os from "node:os";
 import fs from "node:fs";
-import { ActionableError } from "./robot";
+import { randomBytes } from "node:crypto";
+import { ActionableError, LaunchAppOptions } from "./robot";
 
 export function validatePackageName(packageName: string): void {
 	// iOS bundle identifiers (which flow through this same "packageName" parameter
@@ -9,6 +10,15 @@ export function validatePackageName(packageName: string): void {
 	// format, e.g. "com.some-company.app".
 	if (!/^[a-zA-Z0-9._-]+$/.test(packageName)) {
 		throw new ActionableError(`Invalid package name: "${packageName}"`);
+	}
+}
+
+// the legacy robots don't pass anything to the app process, only mobilecli does
+export function rejectLaunchArgumentsAndEnvironment(options: LaunchAppOptions): void {
+	const hasArguments = (options.arguments ?? []).length > 0;
+	const hasEnvironment = Object.keys(options.environment ?? {}).length > 0;
+	if (hasArguments || hasEnvironment) {
+		throw new ActionableError("Launch arguments and environment are not supported with MOBILEMCP_LEGACY_ROBOT=1");
 	}
 }
 
@@ -75,7 +85,7 @@ function isPathUnderRoot(filePath: string, root: string): boolean {
 		return false;
 	}
 
-	if (relative.startsWith("..")) {
+	if (relative === ".." || relative.startsWith(`..${path.sep}`)) {
 		return false;
 	}
 
@@ -89,59 +99,31 @@ export function validateFileExtension(filePath: string, allowedExtensions: strin
 	}
 }
 
-// windows follows up to 63 reparse points per path, linux 40 and macos 32;
-// anything longer is rejected rather than handed to the write
-const MAX_SYMLINK_HOPS = 64;
-
-// Walk `filePath` to the real location a write would land on, following a
-// symlink in EVERY component - not just the parent directory. Resolving only the
-// parent let a symlink at, or before, the final component redirect the write
-// while the check still saw an in-root path: a single final-component link was
-// covered, but a chain whose intermediate link sits inside an allowed root and
-// whose final target is dangling (the file a write would create) was not, so the
-// write escaped. Follow each hop to its target until a component that either
-// exists as a real file or does not exist at all, and hand that to the root check.
-function resolveWithSymlinks(filePath: string): string {
-	let current = path.resolve(filePath);
-
-	// bound the walk so a symlink cycle cannot spin forever
-	for (let hops = 0; hops < MAX_SYMLINK_HOPS; hops++) {
-		const dir = path.dirname(current);
-		const filename = path.basename(current);
-
-		// resolve the containing directory first (it may be a symlink itself,
-		// e.g. /tmp and /var on macOS) so it lines up with the allowed roots
-		let realDir: string;
-		try {
-			realDir = fs.realpathSync(dir);
-		} catch {
-			realDir = dir;
+// Ask the OS where the parent directory really is, instead of predicting it:
+// realpathSync.native follows every symlink and `..` exactly as the write will
+// (plain realpathSync collapses `..` lexically first, which a symlink can abuse).
+// The final component is kept as-is - writeOutputFile and moveOutputFile rename
+// over it, so a link there is replaced rather than followed.
+function resolveOutputPath(filePath: string): string {
+	const dir = path.dirname(filePath);
+	let realDir: string;
+	try {
+		realDir = fs.realpathSync.native(dir);
+	} catch (error: any) {
+		if (error.code === "ELOOP") {
+			throw new ActionableError(`"${filePath}" has too many levels of symbolic links.`);
 		}
 
-		const candidate = path.join(realDir, filename);
-
-		let stat: fs.Stats;
-		try {
-			stat = fs.lstatSync(candidate);
-		} catch {
-			// nothing there yet, it will be created at `candidate`
-			return candidate;
-		}
-
-		if (!stat.isSymbolicLink()) {
-			return candidate;
-		}
-
-		// follow the link to its target - which may itself be a link, or may not
-		// exist yet (exactly where a write would create the file) - and resolve again
-		current = path.resolve(realDir, fs.readlinkSync(candidate));
+		throw new ActionableError(`"${dir}" does not exist or is not a directory.`);
 	}
 
-	throw new ActionableError(`"${filePath}" has too many levels of symbolic links.`);
+	return path.join(realDir, path.basename(filePath));
 }
 
-export function validateOutputPath(filePath: string): void {
-	const resolved = resolveWithSymlinks(filePath);
+// returns the resolved path; write to it, not to `filePath`, so the file lands
+// exactly where it was checked
+export function validateOutputPath(filePath: string): string {
+	const resolved = resolveOutputPath(filePath);
 	const allowedRoots = getAllowedRoots();
 	const isWindows = process.platform === "win32";
 
@@ -159,27 +141,34 @@ export function validateOutputPath(filePath: string): void {
 			`"${dir}" is not in the list of allowed directories. Allowed directories: ${allowedRoots.join(", ")}.`
 		);
 	}
+
+	return resolved;
 }
 
-// checks that filePath may be written to and returns it as an absolute path. a
-// relative path is resolved against the server's working directory, which the
-// caller cannot see, so tools write to and report this absolute path.
-export function resolveOutputPath(filePath: string): string {
-	validateOutputPath(filePath);
-	return path.resolve(filePath);
+// a sibling of `to` with an unguessable name, created with O_EXCL ("wx"), so a
+// file or link planted there makes the write fail instead of redirecting it
+function partialPathFor(to: string): string {
+	return path.join(path.dirname(to), `.${path.basename(to)}.${randomBytes(8).toString("hex")}.partial`);
 }
 
-// O_NOFOLLOW makes the open itself refuse a symlink at the final component, so a
-// link planted after validateOutputPath cannot redirect the write.
-// ponytail: windows has no O_NOFOLLOW, there we rely on validateOutputPath alone
-const WRITE_NO_FOLLOW_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0);
-
+// write next to `filePath` and rename over it: rename replaces whatever sits at
+// `filePath` (a symlink, a hard link, a regular file) instead of writing through
+// it, so a link can never point the write at another file
 export function writeOutputFile(filePath: string, data: string | Buffer): void {
-	const fd = fs.openSync(filePath, WRITE_NO_FOLLOW_FLAGS);
+	const partial = partialPathFor(filePath);
+	const existing = fs.lstatSync(filePath, { throwIfNoEntry: false });
 	try {
-		fs.writeFileSync(fd, data);
-	} finally {
-		fs.closeSync(fd);
+		// 0600 while half-written; a link at `filePath` is replaced, so only a
+		// regular file there passes its mode on to the new file
+		fs.writeFileSync(partial, data, { flag: "wx", mode: 0o600 });
+		if (existing?.isFile()) {
+			fs.chmodSync(partial, existing.mode & 0o777);
+		}
+
+		fs.renameSync(partial, filePath);
+	} catch (error) {
+		fs.rmSync(partial, { force: true });
+		throw error;
 	}
 }
 
@@ -204,7 +193,7 @@ export function moveOutputFile(from: string, to: string): void {
 
 	}
 
-	const partial = path.join(path.dirname(to), `.${path.basename(to)}.${process.pid}-${Date.now()}.partial`);
+	const partial = partialPathFor(to);
 	try {
 		fs.copyFileSync(from, partial, fs.constants.COPYFILE_EXCL);
 		fs.renameSync(partial, to);
@@ -228,8 +217,7 @@ export function finishRecording(recordingPath: string, outputPath: string): stri
 	}
 
 	try {
-		validateOutputPath(outputPath);
-		moveOutputFile(recordingPath, outputPath);
+		moveOutputFile(recordingPath, validateOutputPath(outputPath));
 	} catch (error: any) {
 		// keep the private directory, the recording is still in it
 		return error.message;

@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join, sep } from "node:path";
 import { execFileSync, spawn, ChildProcess } from "node:child_process";
+import { ActionableError } from "./robot";
 
 export interface MobilecliCrashEntry {
 	processName: string;
@@ -83,7 +85,7 @@ export class Mobilecli {
 
 	public executeCommand(args: string[], timeoutMs?: number): string {
 		const path = this.getPath();
-		const options: { encoding: "utf8"; timeout?: number } = { encoding: "utf8" };
+		const options: { encoding: "utf8"; maxBuffer: number; timeout?: number } = { encoding: "utf8", maxBuffer: MAX_BUFFER_SIZE };
 		if (timeoutMs !== undefined) {
 			options.timeout = timeoutMs;
 		}
@@ -107,7 +109,7 @@ export class Mobilecli {
 		}) as Buffer;
 	}
 
-	private static getMobilecliPath(): string {
+	private static getMobilecliPath(currentPath: string = __filename): string {
 		if (process.env.MOBILECLI_PATH) {
 			return process.env.MOBILECLI_PATH;
 		}
@@ -121,10 +123,14 @@ export class Mobilecli {
 		const scopedPackage = `mobilecli-${normalizedPlatform}-${normalizedArch}`;
 		const binaryName = `${scopedPackage}${ext}`;
 
+		const resolvedPath = Mobilecli.resolveFromDependencies(currentPath, scopedPackage, binaryName);
+		if (resolvedPath) {
+			return resolvedPath;
+		}
+
 		const nodeModulesRoots: string[] = [];
 
 		// Check if mobile-mcp is installed as a package
-		const currentPath = __filename;
 		const pathParts = currentPath.split(sep);
 		const lastNodeModulesIndex = pathParts.lastIndexOf("node_modules");
 
@@ -134,7 +140,7 @@ export class Mobilecli {
 		}
 
 		// Not in node_modules, look one directory up from current script
-		nodeModulesRoots.push(join(dirname(dirname(__filename)), "node_modules"));
+		nodeModulesRoots.push(join(dirname(dirname(currentPath)), "node_modules"));
 
 		for (const root of nodeModulesRoots) {
 			// mobilecli <= 1.0.6 shipped the binary in its own bin directory
@@ -152,6 +158,27 @@ export class Mobilecli {
 		}
 
 		throw new Error(`Could not find mobilecli binary for platform: ${platform}`);
+	}
+
+	// mobilecli comes in through mobilewright -> @mobilewright/driver-mobilecli, so with
+	// an isolated layout (pnpm) it is not next to us in node_modules. Walk the same
+	// dependency chain node would. mobilewright and the driver do not export their
+	// package.json, so resolve their entry points instead.
+	private static resolveFromDependencies(currentPath: string, scopedPackage: string, binaryName: string): string | null {
+		try {
+			const mobilewright = createRequire(currentPath).resolve("mobilewright");
+			const driver = createRequire(mobilewright).resolve("@mobilewright/driver-mobilecli");
+			const mobilecli = createRequire(driver).resolve("mobilecli/package.json");
+			const platformPackage = createRequire(mobilecli).resolve(`@mobilenext/${scopedPackage}/package.json`);
+			const binaryPath = join(dirname(platformPackage), binaryName);
+			if (existsSync(binaryPath)) {
+				return binaryPath;
+			}
+		} catch {
+			// fall back to looking in node_modules directly
+		}
+
+		return null;
 	}
 
 	getVersion(): string {
@@ -219,6 +246,11 @@ export class Mobilecli {
 	}
 
 	crashesGet(deviceId: string, id: string): MobilecliCrashGetResponse {
+		// mobilecli would parse an id such as "--help" as an option
+		if (id.startsWith("-")) {
+			throw new ActionableError(`Invalid crash report id: "${id}"`);
+		}
+
 		const output = this.executeCommandBuffer(["device", "crashes", "get", id, "--device", deviceId]);
 		return JSON.parse(output.toString().trim()) as MobilecliCrashGetResponse;
 	}

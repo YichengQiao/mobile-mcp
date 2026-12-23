@@ -34,6 +34,18 @@
 
 https://github.com/user-attachments/assets/bb084777-beb3-4930-ae6f-8d3fe694ddde
 
+## 🚀 クイックスタート
+
+**クイックインストール**: このマシン上の MCP クライアント(Claude Code、Codex、Cursor、VS Code、Gemini CLI など)を検出し、設定するクライアントを選択できます:
+
+```bash
+npx @mobilenext/mobile-mcp@latest install
+```
+
+`--yes` を付けると、確認なしで検出されたすべてのクライアントを設定します。
+
+クライアントごとの手動設定: [インストールと設定](#インストールと設定)
+
 
 <p align="center">
     <a href="https://github.com/mobile-next/">
@@ -110,6 +122,7 @@ https://github.com/user-attachments/assets/bb084777-beb3-4930-ae6f-8d3fe694ddde
 
 ### 入力とナビゲーション
 - **`mobile_type_keys`** - フォーカスされた要素にテキストを入力します（送信の有無を選択可能）
+- **`mobile_fill_text`** - フォーカス中のテキストフィールドの内容を置き換える、または消去します
 - **`mobile_press_button`** - デバイスのボタンを押します（HOME、BACK、VOLUME_UP/DOWN、ENTER など）
 - **`mobile_open_url`** - デバイスのブラウザで URL を開きます
 
@@ -144,7 +157,7 @@ MCP をエージェントおよびモバイルデバイスに接続するため�
 
 ## インストールと設定
 
-**標準設定** はほとんどのツールで動作します:
+ほとんどのツールで動作する **標準設定**:
 
 ```json
 {
@@ -392,6 +405,22 @@ npx @mobilenext/mobile-mcp@latest
 > list available devices
 
 実行中のシミュレーター、エミュレーター、接続済みのデバイスが返ってくるはずです。返ってくれば、Mobile MCP は正しく設定されています。リストが空の場合は、シミュレーターまたはエミュレーターが起動していることを確認してください（[前提条件](#前提条件)を参照）。さらに詳しくは [wiki](https://github.com/mobile-next/mobile-mcp/wiki) をご覧ください。
+
+### 🧪 エージェントのセッションを CI テストに
+
+Mobile MCP でモバイルアプリを自動化、またはテストしていますか？ エージェントに、その操作フローを **[Mobilewright](https://mobilewright.dev/?utm_source=mobile-mcp&utm_medium=readme&utm_campaign=agent-to-ci)** のテストとして書くよう指示しましょう。テストは決定論的になり、CI/CD ワークフローに組み込めます。
+
+```ts
+import { test, expect } from '@mobilewright/test';
+
+test('sign in', async ({ screen }) => {
+  await screen.getByLabel('Email').fill('user@example.com');
+  await screen.getByRole('button', { name: 'Sign In' }).tap();
+  await expect(screen.getByText('Welcome back')).toBeVisible();
+});
+```
+
+`npm init mobilewright@latest` から始めましょう。エージェントのセッションから GitHub Actions で動くテストまでの流れは[ステップバイステップガイド](docs/mobilewright-ci.md)（英語）をご覧ください。
 
 ### ☁️ クラウドデバイスでスケールする
 

@@ -43,6 +43,18 @@ Run it against devices on your own machine, or against real iOS and Android devi
 
 https://github.com/user-attachments/assets/bb084777-beb3-4930-ae6f-8d3fe694ddde
 
+## 🚀 Quick start
+
+**Quick install** detects the MCP clients on this machine (Claude Code, Codex, Cursor, VS Code, Gemini CLI and more) and lets you pick which ones to configure:
+
+```bash
+npx @mobilenext/mobile-mcp@latest install
+```
+
+Add `--yes` to configure every detected client without asking.
+
+Manual setup per client: [Installation and configuration](#installation-and-configuration)
+
 
 <p align="center">
     <a href="https://github.com/mobile-next/">
@@ -89,7 +101,7 @@ How we help to scale mobile automation:
 - **`mobile_get_screen_size`** - Get the screen size of the mobile device in pixels
 - **`mobile_get_orientation`** - Get the current screen orientation of the device
 - **`mobile_set_orientation`** - Change the screen orientation (portrait/landscape)
-- **`mobile_fold_device`** - Fold or unfold a foldable device (iPhone Duo simulators, foldable Android emulators)
+- **`mobile_fold_device`** - Fold or unfold a foldable device by posture (`folded`, `half-open`, `open`) or hinge angle in degrees (iPhone Duo simulators, foldable Android emulators)
 - **`mobile_set_location`** - Override the GPS location reported by the device, or clear the override
 - **`mobile_clipboard`** - Read or replace the device clipboard
 
@@ -102,24 +114,27 @@ How we help to scale mobile automation:
 ### App Management
 - **`mobile_list_apps`** - List all installed apps on the device
 - **`mobile_get_foreground_app`** - Get the app currently in the foreground
-- **`mobile_launch_app`** - Launch an app using its package name
+- **`mobile_launch_app`** - Launch an app using its package name, optionally with a locale, launch arguments (intent extras on Android) and environment variables (iOS)
 - **`mobile_terminate_app`** - Stop and terminate a running app
 - **`mobile_install_app`** - Install an app from file (.apk, .ipa, .app, .zip)
 - **`mobile_uninstall_app`** - Uninstall an app by its package name or bundle ID
+- **`mobile_clear_app_data`** - Clear an app's data so it starts fresh (Android and iOS Simulator)
 
 ### Screen Interaction
-- **`mobile_take_screenshot`** - Take a screenshot to understand what's on screen
+- **`mobile_take_screenshot`** - Take a screenshot to understand what's on screen, optionally clipped to a region
 - **`mobile_save_screenshot`** - Save a screenshot to a file
 - **`mobile_list_elements_on_screen`** - List UI elements with their coordinates and properties
 - **`mobile_click_on_screen_at_coordinates`** - Click at specific x,y coordinates or on an element by its ref
 - **`mobile_double_tap_on_screen`** - Double-tap at specific coordinates or on an element by its ref
 - **`mobile_long_press_on_screen_at_coordinates`** - Long press at specific coordinates or on an element by its ref
+- **`mobile_drag_on_screen`** - Drag from one point or element ref to another, with an optional hold before moving
 - **`mobile_swipe_on_screen`** - Swipe in any direction (up, down, left, right)
 - **`mobile_start_screen_recording`** - Start recording the device screen to a video file
 - **`mobile_stop_screen_recording`** - Stop the active screen recording and save the video
 
 ### Input & Navigation
 - **`mobile_type_keys`** - Type text into focused elements with optional submit
+- **`mobile_fill_text`** - Replace or clear the text of the focused text field
 - **`mobile_press_button`** - Press device buttons (HOME, BACK, VOLUME_UP/DOWN, ENTER, etc.)
 - **`mobile_open_url`** - Open http/https URLs in the device browser
 
@@ -127,7 +142,7 @@ How we help to scale mobile automation:
 - **`mobile_get_device_logs`** - Collect live device logs (logcat on Android, unified log on iOS), optionally saved to a file
 - **`mobile_list_crashes`** - List crash reports available on the device
 - **`mobile_get_crash`** - Get the full content of a crash report by its ID
-- **`mobile_batch_commands`** - Run multiple tools in sequence in a single call (e.g. click, type, click), optionally listing screen elements at the end
+- **`mobile_batch_commands`** - Run multiple tools in sequence in a single call (e.g. click, type, click), with optional `delay` steps in between, optionally listing screen elements at the end
 
 ## 🏗️ Mobile MCP Architecture
 
@@ -154,7 +169,7 @@ What you will need to connect MCP with your agent and mobile devices:
 
 ## Installation and configuration
 
-**Standard config** works in most of the tools:
+To configure it by hand, this **standard config** works in most of the tools:
 
 ```json
 {
@@ -365,13 +380,15 @@ Follow the MCP Servers documentation. For example in `~/.config/opencode/opencod
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "mobile-mcp": {
-      "type": "local",
-      "command": [
-        "npx",
-        "@mobilenext/mobile-mcp@latest"
-      ],
-      "enabled": true
+    "servers": {
+      "mobile-mcp": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@mobilenext/mobile-mcp@latest"
+        ]
+      }
     }
   }
 }
@@ -402,6 +419,22 @@ Once the server is configured, ask your agent to list devices:
 > list available devices
 
 You should get back your running simulators, emulators, and connected devices. If you do, Mobile MCP is wired up correctly. If the list is empty, make sure a simulator or emulator is running (see [Prerequisites](#prerequisites)) — for more help, check the [wiki](https://github.com/mobile-next/mobile-mcp/wiki).
+
+### 🧪 From agent session to CI test
+
+Using Mobile MCP to automate a mobile app, or to test one? Tell your agent to write the flow as a **[Mobilewright](https://mobilewright.dev/?utm_source=mobile-mcp&utm_medium=readme&utm_campaign=agent-to-ci)** test. It becomes deterministic, and part of your CI/CD workflow.
+
+```ts
+import { test, expect } from '@mobilewright/test';
+
+test('sign in', async ({ screen }) => {
+  await screen.getByLabel('Email').fill('user@example.com');
+  await screen.getByRole('button', { name: 'Sign In' }).tap();
+  await expect(screen.getByText('Welcome back')).toBeVisible();
+});
+```
+
+Start with `npm init mobilewright@latest`. The [step-by-step guide](docs/mobilewright-ci.md) goes from an agent session to a test running in GitHub Actions.
 
 ### ☁️ Scale up, use a cloud device
 
@@ -515,6 +548,7 @@ Gmail to contacts "team@example.com".
 |---|---|---|
 | `MOBILEMCP_AUTH` | Require a Bearer token on the Streamable HTTP server (`--listen`) — every request must then send `Authorization: Bearer <token>`. | `MOBILEMCP_AUTH=my-secret-token` |
 | `MOBILEMCP_DISABLE_TELEMETRY` | Disable anonymous usage telemetry. | `MOBILEMCP_DISABLE_TELEMETRY=1` |
+| `DO_NOT_TRACK` | Standard [Console Do Not Track](https://consoledonottrack.com) opt-out; same effect as `MOBILEMCP_DISABLE_TELEMETRY`. | `DO_NOT_TRACK=1` |
 | `MOBILEMCP_ALLOW_UNSAFE_URLS` | Allow `mobile_open_url` to open non-standard URL schemes (blocked by default). | `MOBILEMCP_ALLOW_UNSAFE_URLS=1` |
 | `MOBILEMCP_LEGACY_ROBOT` | Use the legacy platform-specific robots for Android devices and physical iOS devices. iOS simulators continue to use `mobilecli`. | `MOBILEMCP_LEGACY_ROBOT=1` |
 
@@ -529,7 +563,7 @@ Make sure you have your mobile platform SDKs (Xcode, Android SDK) installed and 
 
 ### Telemetry
 
-Mobile MCP collects anonymous usage telemetry via PostHog and Scarf. To disable it, set the `MOBILEMCP_DISABLE_TELEMETRY` environment variable:
+Mobile MCP collects anonymous usage telemetry via PostHog and Scarf. To disable it, set the `MOBILEMCP_DISABLE_TELEMETRY` (or the standard `DO_NOT_TRACK=1`) environment variable:
 
 ```bash
 MOBILEMCP_DISABLE_TELEMETRY=1 npx @mobilenext/mobile-mcp@latest

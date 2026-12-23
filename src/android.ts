@@ -4,8 +4,8 @@ import { existsSync } from "node:fs";
 
 import * as xml from "fast-xml-parser";
 
-import { ActionableError, Button, InstalledApp, Robot, ScreenElement, ScreenElementRect, ScreenSize, SwipeDirection, Orientation } from "./robot";
-import { validatePackageName, validateLocale } from "./utils";
+import { ActionableError, Button, InstalledApp, Robot, ScreenElement, ScreenElementRect, ScreenSize, SwipeDirection, Orientation, LaunchAppOptions } from "./robot";
+import { validatePackageName, validateLocale, rejectLaunchArgumentsAndEnvironment } from "./utils";
 
 export interface AndroidDevice {
 	deviceId: string;
@@ -31,7 +31,7 @@ interface UiAutomatorXml {
 }
 
 const getAdbPath = (): string => {
-	const exeName = process.env.platform === "win32" ? "adb.exe" : "adb";
+	const exeName = process.platform === "win32" ? "adb.exe" : "adb";
 	if (process.env.ANDROID_HOME) {
 		return path.join(process.env.ANDROID_HOME, "platform-tools", exeName);
 	}
@@ -145,8 +145,10 @@ export class AndroidRobot implements Robot {
 			.map(line => line.substring("package:".length));
 	}
 
-	public async launchApp(packageName: string, locale?: string): Promise<void> {
+	public async launchApp(packageName: string, options: LaunchAppOptions = {}): Promise<void> {
 		validatePackageName(packageName);
+		rejectLaunchArgumentsAndEnvironment(options);
+		const locale = options.locale;
 
 		if (locale) {
 			validateLocale(locale);
@@ -409,7 +411,9 @@ export class AndroidRobot implements Robot {
 
 	private escapeShellText(text: string): string {
 		// escape all shell special characters that could be used for injection
-		return text.replace(/[\\'"` \t\n\r|&;()<>{}[\]$*?]/g, "\\$&");
+		// # and ~ are also escaped: they start a comment / a home-path expansion
+		// when they open a word, and a backslash before them is inert elsewhere.
+		return text.replace(/[\\'"` \t\n\r|&;()<>{}[\]$*?#~]/g, "\\$&");
 	}
 
 	private async isDeviceKitInstalled(): Promise<boolean> {
