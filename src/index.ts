@@ -3,7 +3,7 @@ import { createMcpExpressApp } from "@modelcontextprotocol/express";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { createMcpServer, getAgentVersion, getPackageName, getSdkVersion, getServerName } from "./server";
+import { createHttpServerFactory, createMcpServer, getAgentVersion, getPackageName, getSdkVersion, getServerName } from "./server";
 import { error } from "./logger";
 import { Request, Response } from "express";
 import { program } from "commander";
@@ -59,7 +59,7 @@ const startHttpServer = async (host: string, port: number) => {
 	// from the same factory — the same per-request model as before.
 	// onerror keeps request-handling and transport failures in the application
 	// log (the SDK otherwise answers HTTP 500 silently).
-	const handler = createMcpHandler(() => createMcpServer(), { onerror: logMcpError });
+	const handler = createMcpHandler(createHttpServerFactory(), { onerror: logMcpError });
 	const node = toNodeHandler(handler, { onerror: logMcpError });
 
 	app.post("/mcp", (req: Request, res: Response) => {

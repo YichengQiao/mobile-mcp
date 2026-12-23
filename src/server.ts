@@ -72,10 +72,6 @@ interface ActiveRecording {
 	moveError?: string;
 }
 
-// module scope: in --listen mode every http request gets a fresh server from
-// createMcpServer, so recordings must outlive the server that started them.
-const activeRecordings = new Map<string, ActiveRecording>();
-
 // a package that wraps this server sets these to install and report itself under its own name
 export const getServerName = (): string => process.env.MOBILEMCP_SERVER_NAME || "mobile-mcp";
 export const getPackageName = (): string => process.env.MOBILEMCP_PACKAGE_NAME || "@mobilenext/mobile-mcp";
@@ -155,7 +151,14 @@ const describeGesturePoint = (point: GesturePoint): string => {
 	return `coordinates ${point.x}, ${point.y}`;
 };
 
-export const createMcpServer = (): McpServer => {
+// HTTP creates a fresh server per request. Only requests on the same
+// listener should see the same recordings.
+export const createHttpServerFactory = () => {
+	const activeRecordings = new Map<string, ActiveRecording>();
+	return () => createMcpServer(activeRecordings);
+};
+
+export const createMcpServer = (activeRecordings = new Map<string, ActiveRecording>()): McpServer => {
 
 	const server = new McpServer({
 		name: getServerName(),

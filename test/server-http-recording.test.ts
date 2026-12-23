@@ -4,17 +4,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import { createMcpServer } from "../src/server";
+import { createHttpServerFactory } from "../src/server";
 import { Mobilecli } from "../src/mobilecli";
 
 const DEVICE_ID = "emulator-5554";
 
-const createConnectedClient = async () => {
-	const server = createMcpServer();
+const createConnectedClient = async (factory: ReturnType<typeof createHttpServerFactory>) => {
+	const server = factory();
 	const client = new Client({ name: "recording-test", version: "1.0.0" });
 	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 	await server.connect(serverTransport);
 	await client.connect(clientTransport);
+	clients.push(client);
 	return client;
 };
 
@@ -31,6 +32,7 @@ const original = {
 
 // Two minimal MP4 boxes stand in for the file produced by mobilecli.
 const recording = Buffer.from("000000096d6f6f7658000000096d64617458", "hex");
+const clients: Client[] = [];
 const children: ChildProcess[] = [];
 let outputDir: string;
 let savedTelemetryEnv: string | undefined;
@@ -57,7 +59,7 @@ test.beforeEach(() => {
 	};
 });
 
-test.afterEach(() => {
+test.afterEach(async () => {
 	// a failed assertion or stop call must not leave the stand-in running
 	for (const child of children.splice(0)) {
 		if (child.exitCode === null && child.signalCode === null) {
@@ -66,6 +68,7 @@ test.afterEach(() => {
 	}
 
 	Object.assign(Mobilecli.prototype, original);
+	await Promise.all(clients.splice(0).map(client => client.close()));
 	fs.rmSync(outputDir, { recursive: true, force: true });
 	if (savedTelemetryEnv === undefined) {
 		delete process.env.MOBILEMCP_DISABLE_TELEMETRY;
@@ -76,13 +79,18 @@ test.afterEach(() => {
 
 test("stops a recording that was started from another server instance", async () => {
 	// --listen mode creates a new server for every http request
-	const startClient = await createConnectedClient();
-	const stopClient = await createConnectedClient();
+	const listener = createHttpServerFactory();
+	const startClient = await createConnectedClient(listener);
+	const stopClient = await createConnectedClient(listener);
+	const other = await createConnectedClient(createHttpServerFactory());
 	const output = path.join(outputDir, "capture.mp4");
 
 	const started = await callTool(startClient, "mobile_start_screen_recording", { device: DEVICE_ID, output });
 	expect(started).toContain(output);
 	const recordingChild = children[children.length - 1];
+
+	const unrelated = await callTool(other, "mobile_stop_screen_recording", { device: DEVICE_ID });
+	expect(unrelated).toContain("No active recording found");
 
 	const stopped = await callTool(stopClient, "mobile_stop_screen_recording", { device: DEVICE_ID });
 	expect(stopped).not.toContain("No active recording found");
