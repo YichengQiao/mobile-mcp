@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { ChildProcess, spawn } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
@@ -28,10 +29,14 @@ const original = {
 	spawnCommand: Mobilecli.prototype.spawnCommand,
 };
 
+// Two minimal MP4 boxes stand in for the file produced by mobilecli.
+const recording = Buffer.from("000000096d6f6f7658000000096d64617458", "hex");
 const children: ChildProcess[] = [];
+let outputDir: string;
 let savedTelemetryEnv: string | undefined;
 
 test.beforeEach(() => {
+	outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "http-recording-"));
 	savedTelemetryEnv = process.env.MOBILEMCP_DISABLE_TELEMETRY;
 	process.env.MOBILEMCP_DISABLE_TELEMETRY = "1";
 
@@ -44,7 +49,8 @@ test.beforeEach(() => {
 	});
 
 	// a long-running stand-in for "mobilecli screenrecord" that exits on SIGINT
-	Mobilecli.prototype.spawnCommand = () => {
+	Mobilecli.prototype.spawnCommand = args => {
+		fs.writeFileSync(args[args.indexOf("--output") + 1], recording);
 		const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
 		children.push(child);
 		return child;
@@ -60,6 +66,7 @@ test.afterEach(() => {
 	}
 
 	Object.assign(Mobilecli.prototype, original);
+	fs.rmSync(outputDir, { recursive: true, force: true });
 	if (savedTelemetryEnv === undefined) {
 		delete process.env.MOBILEMCP_DISABLE_TELEMETRY;
 	} else {
@@ -71,7 +78,7 @@ test("stops a recording that was started from another server instance", async ()
 	// --listen mode creates a new server for every http request
 	const startClient = await createConnectedClient();
 	const stopClient = await createConnectedClient();
-	const output = path.join(os.tmpdir(), `recording-test-${Date.now()}.mp4`);
+	const output = path.join(outputDir, "capture.mp4");
 
 	const started = await callTool(startClient, "mobile_start_screen_recording", { device: DEVICE_ID, output });
 	expect(started).toContain(output);
@@ -79,8 +86,9 @@ test("stops a recording that was started from another server instance", async ()
 
 	const stopped = await callTool(stopClient, "mobile_stop_screen_recording", { device: DEVICE_ID });
 	expect(stopped).not.toContain("No active recording found");
-	expect(stopped).toContain("Recording stopped");
+	expect(stopped).toContain("Recording stopped. File:");
 	expect(stopped).toContain(output);
+	expect(fs.readFileSync(output)).toEqual(recording);
 	// stop must end the recording process, not only forget it
 	expect(recordingChild.exitCode !== null || recordingChild.signalCode !== null).toBe(true);
 
