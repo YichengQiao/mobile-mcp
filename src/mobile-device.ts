@@ -1,3 +1,4 @@
+import { hasEmptyAndroidWebView } from "./webview";
 import { Mobilecli } from "./mobilecli";
 import { ActionableError, Button, FoldPosture, ForegroundApp, GesturePoint, InstalledApp, LaunchAppOptions, Orientation, Robot, ScreenElement, ScreenSize, ScreenshotOptions, SwipeDirection } from "./robot";
 
@@ -366,7 +367,7 @@ export class MobileDevice implements Robot {
 		this.runCommand(["io", "longpress", ref, "--duration", `${Math.round(duration)}`]);
 	}
 
-	public async getElementsOnScreen(): Promise<ScreenElement[]> {
+	private readElements(): UIElementResponse[] {
 		const response = this.runJsonCommand<DumpUIResponse>(["dump", "ui"]);
 		const elements = response.data?.elements;
 
@@ -374,10 +375,22 @@ export class MobileDevice implements Robot {
 			throw new ActionableError("No UI hierarchy was returned for this device - its screen is most likely off or locked. Wake it up (for example with mobile_press_button using HOME, or POWER when that is supported) and try again");
 		}
 
+		return elements;
+	}
+
+	public async getElementsOnScreen(): Promise<ScreenElement[]> {
+		const first = this.readElements();
+		// Refs belong to a single dump. Never merge elements from both reads.
+		const elements = hasEmptyAndroidWebView(first) ? this.readElements() : first;
 		return elements.flatMap(element => flattenUIElement(element));
 	}
 
 	public async getRawUIHierarchy(): Promise<unknown> {
+		const first = this.readRawUIHierarchy();
+		return hasEmptyAndroidWebView(first) ? this.readRawUIHierarchy() : first;
+	}
+
+	private readRawUIHierarchy(): unknown {
 		const response = this.runJsonCommand<DumpUIResponse>(["dump", "ui", "--format", "raw", "--full"]);
 		const rawData = response.data?.rawData;
 

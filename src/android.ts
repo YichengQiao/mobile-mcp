@@ -1,3 +1,4 @@
+import { hasEmptyAndroidWebView } from "./webview";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -368,10 +369,12 @@ export class AndroidRobot implements Robot {
 	}
 
 	public async getElementsOnScreen(): Promise<ScreenElement[]> {
-		const parsedXml = await this.getUiAutomatorXml();
-		const hierarchy = parsedXml.hierarchy;
-		const elements = this.collectElements(hierarchy.node);
-		return elements;
+		let { hierarchy } = await this.getUiAutomatorXml();
+		if (hasEmptyAndroidWebView(hierarchy.node)) {
+			hierarchy = (await this.getUiAutomatorXml()).hierarchy;
+		}
+
+		return this.collectElements(hierarchy.node);
 	}
 
 	public async terminateApp(packageName: string): Promise<void> {
