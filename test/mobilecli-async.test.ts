@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import { Mobilecli, MobilecliTimeoutError } from "../src/mobilecli";
+import { createMcpHandler } from "@modelcontextprotocol/server";
+import { commandSignal, Mobilecli, MobilecliTimeoutError } from "../src/mobilecli";
 import { createMcpServer } from "../src/server";
 
 const withPendingLookup = async (run: (client: Client, started: Promise<void>, release: () => void, calls: string[]) => Promise<void>, fail = false) => {
@@ -87,4 +88,53 @@ test("cancelling a tap during discovery leaves the other caller active", async (
 		expect((await size).content).toEqual([{ type: "text", text: "Screen size is 720x1520 pixels" }]);
 		expect(calls).toEqual(["--version", "devices", "device"]);
 	});
+});
+
+test("aborting one HTTP request leaves a concurrent request with the same JSON-RPC id active", async () => {
+	const handler = createMcpHandler(() => createMcpServer());
+	const list = (signal?: AbortSignal) => handler.fetch(new Request("http://localhost/mcp", {
+		method: "POST",
+		headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream" },
+		body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "mobile_list_available_devices", arguments: {} } }),
+		signal,
+	}));
+
+	const previous = Mobilecli.prototype.executeCommand;
+	const signals: AbortSignal[] = [];
+	let release!: () => void;
+	const pending = new Promise<void>(resolve => { release = resolve; });
+	Mobilecli.prototype.executeCommand = async args => {
+		if (args[0] === "--version") {
+			return "mobilecli version 1.0.29";
+		}
+
+		const signal = commandSignal.getStore();
+		if (!signal) {
+			throw new Error("Missing request signal");
+		}
+
+		signals.push(signal);
+		await pending;
+		signal.throwIfAborted();
+		return JSON.stringify({ status: "ok", data: { devices: [{ id: "still-online", platform: "android", state: "online" }] } });
+	};
+
+	try {
+		const controller = new AbortController();
+		// The transport can close the first response without a result.
+		const first = Promise.allSettled([list(controller.signal).then(response => response.text())]);
+		await expect.poll(() => signals.length).toBe(1);
+		const second = list();
+		await expect.poll(() => signals.length).toBe(2);
+		controller.abort();
+		await expect.poll(() => signals.map(signal => signal.aborted)).toEqual([true, false]);
+		release();
+		const response = await second;
+		expect(response.status).toBe(200);
+		expect(await response.text()).toContain("still-online");
+		await first;
+	} finally {
+		release();
+		Mobilecli.prototype.executeCommand = previous;
+	}
 });
