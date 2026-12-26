@@ -1,5 +1,5 @@
 import { Mobilecli } from "./mobilecli";
-import { ActionableError, Button, FoldPosture, ForegroundApp, GesturePoint, InstalledApp, LaunchAppOptions, Orientation, Robot, ScreenElement, ScreenSize, ScreenshotOptions, SwipeDirection } from "./robot";
+import { ActionableError, Button, Dimensions, FoldPosture, ForegroundApp, GesturePoint, InstalledApp, LaunchAppOptions, Orientation, Robot, ScreenElement, ScreenSize, ScreenshotOptions, SwipeDirection } from "./robot";
 
 import { XMLParser } from "fast-xml-parser";
 
@@ -179,7 +179,7 @@ export class MobileDevice implements Robot {
 		return this.getDeviceInfo().screenSize ?? { width: 0, height: 0, scale: 1.0 };
 	}
 
-	public async swipe(direction: SwipeDirection): Promise<void> {
+	public async getSwipeScreenSize(): Promise<Dimensions> {
 		const { platform, type, screenSize } = this.getDeviceInfo();
 		let { width, height } = screenSize ?? { width: 0, height: 0 };
 
@@ -195,6 +195,11 @@ export class MobileDevice implements Robot {
 			}
 		}
 
+		return { width, height };
+	}
+
+	public async swipe(direction: SwipeDirection): Promise<void> {
+		const { width, height } = await this.getSwipeScreenSize();
 		const horizontal = direction === "left" || direction === "right";
 		const span = horizontal ? width : height;
 		const cross = horizontal ? height : width;
