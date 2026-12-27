@@ -309,7 +309,7 @@ export class Mobilecli {
 
 	async agentStatus(deviceId: string): Promise<MobilecliAgentStatusResponse> {
 		try {
-			const output = await this.executeCommand(["agent", "status", "--device", deviceId]);
+			const output = await this.executeCommand(["agent", "status", "--device", deviceId], READ_TIMEOUT_MS);
 			return JSON.parse(output) as MobilecliAgentStatusResponse;
 		} catch (error: any) {
 			// mobilecli exits 1 when the agent is missing, but still prints the json status

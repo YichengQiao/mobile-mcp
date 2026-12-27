@@ -262,6 +262,19 @@ test.describe("mobilecli", () => {
 	});
 
 	test.describe("agentStatus", () => {
+		test("uses the discovery deadline for status and keeps the longer install deadline", async () => {
+			const cli = new Mobilecli();
+			const calls: [string, number | undefined][] = [];
+			cli.executeCommand = async (args, timeoutMs) => {
+				calls.push([args[1], timeoutMs]);
+				return JSON.stringify({ status: "ok", data: { message: "installed" } });
+			};
+
+			await cli.agentStatus("SIM-ID");
+			await cli.agentInstall("SIM-ID");
+			expect(calls).toEqual([["status", 30000], ["install", 300000]]);
+		});
+
 		test("should return fail status when agent is not installed and mobilecli exits non-zero", async () => {
 			const mobilecli = new Mobilecli();
 			const notInstalledResponse = JSON.stringify({ status: "fail", data: { message: "Agent is not installed on the device" } });
