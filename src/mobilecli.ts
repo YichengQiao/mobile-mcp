@@ -105,7 +105,8 @@ export class Mobilecli {
 	 * Spawns `mobilecli screenrecord` and resolves only once mobilecli reports that
 	 * recording has started. Rejects on spawn error, early exit, or startup timeout.
 	 */
-	public startScreenRecording(args: string[]): Promise<ChildProcess> {
+	public startScreenRecording(args: string[], signal?: AbortSignal): Promise<ChildProcess> {
+		signal?.throwIfAborted();
 		const child = this.spawnCommand(args, true);
 		const stdout = child.stdout!;
 		const stderr = child.stderr!;
@@ -117,6 +118,7 @@ export class Mobilecli {
 			const finish = () => {
 				settled = true;
 				clearTimeout(timer);
+				signal?.removeEventListener("abort", cancel);
 				stdout.off("data", onData);
 				stderr.off("data", onData);
 				stdout.resume();
@@ -132,6 +134,11 @@ export class Mobilecli {
 				reject(error);
 			};
 
+			const cancel = () => {
+				fail(new Error("Screen recording start cancelled"));
+				child.kill("SIGINT");
+			};
+
 			const onData = (chunk: Buffer) => {
 				output = (output + chunk.toString()).slice(-MAX_BUFFER_SIZE);
 				if (!settled && output.includes(SCREEN_RECORDING_STARTED)) {
@@ -145,11 +152,12 @@ export class Mobilecli {
 				fail(new Error("Timed out waiting for mobilecli to start screen recording"));
 			}, TIMEOUT);
 
+			signal?.addEventListener("abort", cancel, { once: true });
 			stdout.on("data", onData);
 			stderr.on("data", onData);
 			child.once("error", fail);
-			child.once("exit", (code, signal) => {
-				const status = signal ? `signal ${signal}` : `code ${code ?? "unknown"}`;
+			child.once("exit", (code, exitSignal) => {
+				const status = exitSignal ? `signal ${exitSignal}` : `code ${code ?? "unknown"}`;
 				fail(new Error(output.trim() || `mobilecli exited before screen recording started (${status})`));
 			});
 		});
