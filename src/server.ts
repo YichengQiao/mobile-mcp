@@ -77,7 +77,7 @@ export const createMcpServer = (): McpServer => {
 		openWorldHint?: boolean;
 	}
 
-	type ToolCallback = (args: any, telemetry: Record<string, string | number>) => Promise<string>;
+	type ToolCallback = (args: any, telemetry: Record<string, string | number>, signal?: AbortSignal) => Promise<string>;
 
 	// ponytail: batch calls tool callbacks directly, bypassing mcp transport
 	const toolCallbacks = new Map<string, { callback: ToolCallback; paramsSchema: ZodSchemaShape }>();
@@ -94,7 +94,7 @@ export const createMcpServer = (): McpServer => {
 				trace(`Invoking ${name} with args: ${JSON.stringify(args)}`);
 				const start = +new Date();
 				const telemetry: Record<string, string | number> = {};
-				const response = await cb(args, telemetry);
+				const response = await cb(args, telemetry, _extra.signal);
 				const duration = +new Date() - start;
 				trace(`=> ${response}`);
 				posthog("tool_invoked", { "ToolName": name, "Duration": duration, ...telemetry }).then();
@@ -986,7 +986,7 @@ export const createMcpServer = (): McpServer => {
 			timeLimit: z.coerce.number().optional().describe("Maximum recording duration in seconds. The recording will stop automatically after this time."),
 		},
 		{ readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-		async ({ device, output, timeLimit }) => {
+		async ({ device, output, timeLimit }, _telemetry, signal) => {
 			if (output) {
 				validateFileExtension(output, ALLOWED_RECORDING_EXTENSIONS, "start_screen_recording");
 				validateOutputPath(output);
@@ -1013,7 +1013,7 @@ export const createMcpServer = (): McpServer => {
 			startingRecordings.add(device);
 			let child: ChildProcess;
 			try {
-				child = await mobilecli.startScreenRecording(args);
+				child = await mobilecli.startScreenRecording(args, signal);
 			} finally {
 				startingRecordings.delete(device);
 			}
@@ -1124,12 +1124,15 @@ export const createMcpServer = (): McpServer => {
 			listElementsAtEnd: z.boolean().optional().describe("Run mobile_list_elements_on_screen after the last step and include its result. Defaults to false"),
 		},
 		{ readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-		async ({ device, steps, stopOnError, listElementsAtEnd }, telemetry) => {
+		async ({ device, steps, stopOnError, listElementsAtEnd }, telemetry, signal) => {
 			const shouldStopOnError = stopOnError ?? true;
 			const results: string[] = [];
 			telemetry.StepCount = steps.length;
 
 			for (let i = 0; i < steps.length; i++) {
+				if (signal?.aborted) {
+					break;
+				}
 				const step = steps[i];
 				if (step.name === "mobile_batch_commands") {
 					throw new ActionableError("mobile_batch_commands cannot be nested");
@@ -1146,7 +1149,7 @@ export const createMcpServer = (): McpServer => {
 
 				try {
 					const args = z.object(entry.paramsSchema).parse({ device, ...step.arguments });
-					const output = await entry.callback(args, {});
+					const output = await entry.callback(args, {}, signal);
 					results.push(`Step ${i + 1} (${step.name}): ${output}`);
 				} catch (error: any) {
 					results.push(`Step ${i + 1} (${step.name}) failed: ${error.message}`);
@@ -1156,7 +1159,7 @@ export const createMcpServer = (): McpServer => {
 				}
 			}
 
-			if (listElementsAtEnd) {
+			if (listElementsAtEnd && !signal?.aborted) {
 				results.push(await toolCallbacks.get("mobile_list_elements_on_screen")!.callback({ device }, {}));
 			}
 
