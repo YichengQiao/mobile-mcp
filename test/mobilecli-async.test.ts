@@ -1,3 +1,7 @@
+import { mkdtempSync, readFileSync, rmSync, rmdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MobileDevice } from "../src/mobile-device";
 import { test, expect } from "@playwright/test";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler } from "@modelcontextprotocol/server";
@@ -137,4 +141,50 @@ test("aborting one HTTP request leaves a concurrent request with the same JSON-R
 		release();
 		Mobilecli.prototype.executeCommand = previous;
 	}
+});
+
+test("a cancelled screenshot cannot overwrite a later save to the same file", async () => {
+	await withPendingLookup(async (client, _lookup, releaseLookup) => {
+		releaseLookup();
+		const dir = mkdtempSync(join(tmpdir(), "screenshot-save-"));
+		const saveTo = join(dir, "screen.png");
+		const original = MobileDevice.prototype.getScreenshot;
+		let started!: () => void;
+		let finish!: () => void;
+		const pending = new Promise<void>(resolve => { started = resolve; });
+		const capture = new Promise<void>(resolve => { finish = resolve; });
+		let first = true;
+		MobileDevice.prototype.getScreenshot = async () => {
+			if (first) {
+				first = false;
+				started();
+				// A backend can still deliver a frame after the client has cancelled.
+				await capture;
+				return Buffer.from("older");
+			}
+
+			return Buffer.from("newer");
+		};
+
+		try {
+			const controller = new AbortController();
+			const request = { name: "mobile_save_screenshot", arguments: { device: "a", saveTo } };
+			const older = client.callTool(request, { signal: controller.signal });
+			await pending;
+			controller.abort();
+			await expect(older).rejects.toThrow();
+
+			const newer = await client.callTool(request);
+			expect(newer.isError).toBeFalsy();
+			expect(readFileSync(saveTo, "utf8")).toBe("newer");
+			finish();
+			await client.ping();
+			expect(readFileSync(saveTo, "utf8")).toBe("newer");
+		} finally {
+			finish();
+			MobileDevice.prototype.getScreenshot = original;
+			rmSync(saveTo, { force: true });
+			rmdirSync(dir);
+		}
+	});
 });
