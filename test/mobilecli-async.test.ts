@@ -96,12 +96,19 @@ test("cancelling a tap during discovery leaves the other caller active", async (
 
 test("aborting one HTTP request leaves a concurrent request with the same JSON-RPC id active", async () => {
 	const handler = createMcpHandler(() => createMcpServer());
-	const list = (signal?: AbortSignal) => handler.fetch(new Request("http://localhost/mcp", {
-		method: "POST",
-		headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream" },
-		body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "mobile_list_available_devices", arguments: {} } }),
-		signal,
-	}));
+	// Match toNodeHandler(req, res, req.body). Without parsedBody the SDK
+	// clones the Request before routing and tests a different abort path.
+	const list = (signal?: AbortSignal) => {
+		const parsedBody = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "mobile_list_available_devices", arguments: {} } };
+		const request = new Request("http://localhost/mcp", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream" },
+			body: JSON.stringify(parsedBody),
+			signal,
+		});
+
+		return handler.fetch(request, { parsedBody });
+	};
 
 	const previous = Mobilecli.prototype.executeCommand;
 	const signals: AbortSignal[] = [];
