@@ -1401,10 +1401,11 @@ export const createMcpServer = (): McpServer => {
 				// A time limit can close the CLI without a stop request.
 				finished: new Promise<string | undefined>(resolve => {
 					child.once("close", exitCode => {
-						resolve(finishCliRecording(recordingPath, outputPath, {
+						const save = finishCliRecording(recordingPath, outputPath, {
 							exitCode,
 							waitForWriter: process.platform === "win32" && child.killed && exitCode === null,
-						}));
+						});
+						resolve(trackRecordingSave(save));
 					});
 				}).then(error => {
 					if (error && !child.killed) {
