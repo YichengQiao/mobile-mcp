@@ -169,7 +169,20 @@ const describeGesturePoint = (point: GesturePoint): string => {
 	return `coordinates ${point.x}, ${point.y}`;
 };
 
-export const createMcpServer = (): McpServer => {
+const createRecordingState = () => ({
+	activeRecordings: new Map<string, ActiveRecording>(),
+	stoppingDevices: new Set<string>(),
+	recordingOutputs: new Set<string>(),
+});
+
+// HTTP creates a server per request. Keep the device and output reservations
+// on the listener, including while a previous request is saving its file.
+export const createHttpServerFactory = () => {
+	const recordings = createRecordingState();
+	return () => createMcpServer(recordings);
+};
+
+export const createMcpServer = (recordings = createRecordingState()): McpServer => {
 
 	const server = new McpServer({
 		name: getServerName(),
@@ -320,9 +333,7 @@ export const createMcpServer = (): McpServer => {
 	};
 
 	const mobilecli = new Mobilecli();
-	const activeRecordings = new Map<string, ActiveRecording>();
-	const stoppingDevices = new Set<string>();
-	const recordingOutputs = new Set<string>();
+	const { activeRecordings, stoppingDevices, recordingOutputs } = recordings;
 	const outputKey = (file: string) => process.platform === "win32" ? file.toLowerCase() : file;
 	const agentVerifiedSimulators = new Set<string>();
 	const activeLoginProcesses: ChildProcess[] = [];
