@@ -86,6 +86,15 @@ export const stopActiveRecordings = (): void => {
 };
 
 const pendingRecordingStops = new Set<Promise<unknown>>();
+const trackRecordingSave = async <T>(pending: Promise<T>): Promise<T> => {
+	pendingRecordingStops.add(pending);
+	try {
+		return await pending;
+	} finally {
+		pendingRecordingStops.delete(pending);
+	}
+};
+
 export const waitForRecordingStops = async (): Promise<void> => {
 	await Promise.allSettled(pendingRecordingStops);
 };
@@ -1403,10 +1412,11 @@ export const createMcpServer = (recordings = createRecordingState()): McpServer 
 				// A time limit can close the CLI without a stop request.
 				finished: new Promise<string | undefined>(resolve => {
 					child.once("close", exitCode => {
-						resolve(finishCliRecording(recordingPath, outputPath, {
+						const save = finishCliRecording(recordingPath, outputPath, {
 							exitCode,
 							waitForWriter: process.platform === "win32" && child.killed && exitCode === null,
-						}));
+						});
+						resolve(trackRecordingSave(save));
 					});
 				}).then(error => {
 					if (error && !child.killed) {
@@ -1441,15 +1451,7 @@ export const createMcpServer = (recordings = createRecordingState()): McpServer 
 		}
 	);
 
-	const trackRecordingStop = (stop: ToolCallback): ToolCallback => async (...args) => {
-		const pending = stop(...args);
-		pendingRecordingStops.add(pending);
-		try {
-			return await pending;
-		} finally {
-			pendingRecordingStops.delete(pending);
-		}
-	};
+	const trackRecordingStop = (stop: ToolCallback): ToolCallback => (...args) => trackRecordingSave(stop(...args));
 
 	tool(
 		"mobile_stop_screen_recording",

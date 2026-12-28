@@ -433,6 +433,8 @@ export class MobileDevice implements Robot {
 		return new Promise((resolve, reject) => {
 			const stdout: Buffer[] = [];
 			const stderr: Buffer[] = [];
+			let remaining = limit;
+			let exitTimer: NodeJS.Timeout | undefined;
 			let forceKill: NodeJS.Timeout | undefined;
 			const stop = () => {
 				if (forceKill) {
@@ -447,13 +449,23 @@ export class MobileDevice implements Robot {
 			signal?.addEventListener("abort", stop, { once: true });
 			const cleanup = () => {
 				clearTimeout(timer);
+				clearTimeout(exitTimer);
 				clearTimeout(forceKill);
 				signal?.removeEventListener("abort", stop);
 			};
 
 			child.stdout?.on("data", (chunk: Buffer) => {
-				if (forceKill) {
+				if (forceKill || exitTimer) {
 					return;
+				}
+				// Each log is one JSON line. After the last one, give the CLI a
+				// second to report its exit status without extending the deadline.
+				for (let i = chunk.indexOf("\n"); i !== -1; i = chunk.indexOf("\n", i + 1)) {
+					if (--remaining === 0) {
+						stdout.push(chunk.subarray(0, i + 1));
+						exitTimer = setTimeout(stop, 1000);
+						return;
+					}
 				}
 				stdout.push(chunk);
 				if (timeoutMode === "idle") {
@@ -470,7 +482,9 @@ export class MobileDevice implements Robot {
 
 			child.on("close", code => {
 				cleanup();
-				if (code !== 0 && !child.killed) {
+				// killed means the signal was sent. The CLI can still receive a
+				// daemon error and exit with a nonzero status after SIGTERM.
+				if (code !== 0 && !(child.killed && code === null)) {
 					reject(new Error(`mobilecli device logs failed with code ${code}: ${Buffer.concat(stderr).toString().trim()}`));
 					return;
 				}

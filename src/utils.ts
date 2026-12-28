@@ -149,7 +149,8 @@ export function validateOutputPath(filePath: string): string {
 // a sibling of `to` with an unguessable name, created with O_EXCL ("wx"), so a
 // file or link planted there makes the write fail instead of redirecting it
 function partialPathFor(to: string): string {
-	return path.join(path.dirname(to), `.${path.basename(to)}.${randomBytes(8).toString("hex")}.partial`);
+	// The destination name may already be at the filesystem's length limit.
+	return path.join(path.dirname(to), `.${randomBytes(8).toString("hex")}.partial`);
 }
 
 // write next to `filePath` and rename over it: rename replaces whatever sits at
@@ -212,7 +213,7 @@ export async function moveOutputFile(from: string, to: string): Promise<void> {
 
 	const partial = partialPathFor(to);
 	try {
-		fs.copyFileSync(from, partial, fs.constants.COPYFILE_EXCL);
+		await fs.promises.copyFile(from, partial, fs.constants.COPYFILE_EXCL);
 		await renameRecording(partial, to);
 	} catch (error) {
 		fs.rmSync(partial, { force: true });

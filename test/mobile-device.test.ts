@@ -508,6 +508,60 @@ test.describe("MobileDevice", () => {
 			}
 		});
 
+		test("a full log capture does not wait for a stalled daemon to finish", async () => {
+			const { device, child } = createMockLogStream(null);
+			mock.timers.enable({ apis: ["setTimeout"] });
+			try {
+				const pending = device.getLogs(2, ["tag=Probe"], 20000, "total");
+				child.stdout.emit("data", Buffer.from('{"message":"one\\nline"}\n{"mess'));
+				mock.timers.tick(3000);
+				expect(child.killed).toBe(false);
+				child.stdout.emit("data", Buffer.from('age":"two"}\n'));
+				mock.timers.tick(1000);
+				expect(child.killed).toBe(true);
+				expect(await pending).toBe('{"message":"one\\nline"}\n{"message":"two"}');
+			} finally {
+				mock.timers.reset();
+			}
+		});
+
+		test("a full chunk near the deadline does not extend the capture", async () => {
+			const { device, child } = createMockLogStream(null);
+			mock.timers.enable({ apis: ["setTimeout"] });
+			try {
+				const pending = device.getLogs(2, [], 2000, "total");
+				mock.timers.tick(1900);
+				child.stdout.emit("data", Buffer.from('{"n":1}\n{"n":2}\n{"n":3}\n'));
+				child.stdout.emit("data", Buffer.from('{"n":4}\n'));
+				mock.timers.tick(100);
+				expect(child.killed).toBe(true);
+				expect(await pending).toBe('{"n":1}\n{"n":2}');
+			} finally {
+				mock.timers.reset();
+			}
+		});
+
+		for (const afterStop of [false, true]) {
+			test(`a CLI error after the last log entry fails the capture ${afterStop ? "after" : "before"} SIGTERM`, async () => {
+				const { device, child } = createMockLogStream(null);
+				child.kill = () => { child.killed = true; };
+				mock.timers.enable({ apis: ["setTimeout"] });
+				try {
+					const pending = device.getLogs(1, [], 30000);
+					child.stdout.emit("data", Buffer.from('{"message":"one"}\n'));
+					if (afterStop) {
+						mock.timers.tick(1000);
+					}
+					expect(child.killed).toBe(afterStop);
+					child.stderr.emit("data", Buffer.from("log transport failed"));
+					child.emit("close", 1);
+					await expect(pending).rejects.toThrow("log transport failed");
+				} finally {
+					mock.timers.reset();
+				}
+			});
+		}
+
 		test("a sparse match does not extend the capture deadline", async () => {
 			const { device, child } = createMockLogStream(null);
 			mock.timers.enable({ apis: ["setTimeout"] });
